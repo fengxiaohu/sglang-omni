@@ -1,0 +1,18 @@
+name: Verify PR 5009 legacy Nightly rejection
+on:
+  push:
+    branches: ['codex/verify-5009-gbidtnxe']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install test dependencies
+        run: python3 -m venv "$RUNNER_TEMP/p1-env" && "$RUNNER_TEMP/p1-env/bin/pip" install pytest==8.4.0 PyYAML==6.0.2
+      - name: Verify both rerun calls are rejected (source bd25704)
+        run: '"$RUNNER_TEMP/p1-env/bin/python" -m pytest -v -s tests/unit_test/ci/test_pr_ci_approval.py::test_legacy_voxt_nightly_pull_request_runs_refuse_reruns'
