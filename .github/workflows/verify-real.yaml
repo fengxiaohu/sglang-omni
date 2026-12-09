@@ -1,0 +1,50 @@
+name: Verify real Nightly rejection
+on:
+  push:
+    branches: ['codex/p1-check-q4drftyv']
+permissions:
+  contents: read
+  actions: read
+  issues: write
+  pull-requests: write
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install PyGithub
+        run: python -m venv "$RUNNER_TEMP/p1" && "$RUNNER_TEMP/p1/bin/pip" install PyGithub==2.8.1
+      - name: Submit real test command, verify refusal and compare live run attempts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO_FULL_NAME: fengxiaohu/sglang-omni
+          PR_NUMBER: '72'
+          TARGET_RUN: '48222800252'
+          TARGET_SHA: '7177451d616a34f7f0dec475a2331049e14b7ecf'
+          PYTHONPATH: .github/scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          api="repos/$REPO_FULL_NAME"
+          get_run() { gh api "$api/actions/runs/$TARGET_RUN"; }
+          before=$(get_run)
+          jq -e --arg sha "$TARGET_SHA" '.head_sha==$sha and .event=="pull_request" and .path==".github/workflows/voxt-nightly.yaml" and .conclusion=="failure" and .status=="completed"' <<<"$before" >/dev/null
+          gh api "$api/pulls/$PR_NUMBER" | jq -e --arg sha "$TARGET_SHA" '.head.sha==$sha and ([.labels[].name]|index("ci-approved")==null)' >/dev/null
+          echo "Before: $(jq -c '{id,run_attempt,status,conclusion}' <<<"$before")"
+          command=$(gh api --method POST "$api/issues/$PR_NUMBER/comments" -f body='/rerun-failed-ci')
+          export COMMENT_BODY=$(jq -r .body <<<"$command")
+          export COMMENT_ID=$(jq -r .id <<<"$command")
+          export USER_LOGIN=$(jq -r .user.login <<<"$command")
+          test "$USER_LOGIN" = 'github-actions[bot]'
+          echo "Command: $(jq -r .html_url <<<"$command")"
+          "$RUNNER_TEMP/p1/bin/python" scripts/ci/utils/slash_command_handler.py | tee "$RUNNER_TEMP/handler.log"
+          grep -F 'Refusing legacy rerun for PR #72: Voxt Nightly:' "$RUNNER_TEMP/handler.log"
+          reply=$(gh api "$api/issues/$PR_NUMBER/comments?per_page=100" | jq -er --argjson command "$COMMENT_ID" '[.[] | select(.id > $command and .user.login=="github-actions[bot]" and (.body|startswith("Could not rerun eligible workflows: Voxt Nightly:")))] | last.html_url // empty')
+          echo "Refusal: $reply"
+          after=$(get_run)
+          jq -e --argjson before "$before" '.id==$before.id and .run_attempt==$before.run_attempt and .status=="completed" and .conclusion=="failure"' <<<"$after" >/dev/null
+          echo "After: $(jq -c '{id,run_attempt,status,conclusion}' <<<"$after")"
