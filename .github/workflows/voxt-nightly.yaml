@@ -1,0 +1,13 @@
+name: Voxt Nightly
+on:
+  pull_request:
+    branches: ['codex/p1-base-q4drftyv']
+    types: [opened]
+permissions: {}
+jobs:
+  fixture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Intentional failure for the PR 5009 rejection check
+        run: exit 1
