@@ -1,0 +1,421 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Check that a Cookbook refactor kept its commands, tables and anchors.
+
+Run from the repository root with the merge base and the head of the change:
+
+    python .claude/skills/sglang-omni-cookbook/scripts/check_cookbook_refactor.py \
+        origin/main HEAD docs/cookbook/nemotron3_5_asr.md
+
+``HEAD`` may be any revision, or ``WORKTREE`` to read the uncommitted files.
+When a refactor moves material into subpages, name them after the page so that
+blocks and rows found there count as kept rather than removed:
+
+    ... origin/main WORKTREE docs/cookbook/fishaudio_drama3.md \
+        docs/cookbook/fishaudio_drama3/tuning.md docs/cookbook/fishaudio_drama3/reference.md
+
+The script compares the base and head versions of the page and reports:
+
+* fenced code blocks that changed (fail), were removed (warn) or were added (info);
+* table rows whose first cell matches but whose other cells changed (fail),
+  rows that disappeared (warn) and rows that appeared (info);
+* heading slugs and explicit ``id`` anchors that the head no longer defines
+  (warn), and among those the ones another document or the page itself still
+  links to (fail);
+* relative links in the head page whose file or fragment does not resolve (fail).
+
+Removed blocks and rows are warnings because a D8 refactor may delete a copy
+that a shared guide already owns. Confirm each one in the PR description.
+The exit status is 1 when any check fails, otherwise 0. Only the standard
+library and ``git`` are used.
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import posixpath
+import re
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+WORKTREE = "WORKTREE"
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+HEADING_RE = re.compile(r"^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
+TABLE_ROW_RE = re.compile(r"^\s*\|.*\|\s*$")
+TABLE_SEPARATOR_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
+ID_RE = re.compile(r"""<[a-zA-Z][^>]*\sid=["']([^"']+)["']""")
+MYST_TARGET_RE = re.compile(r"^\(([^)\s]+)\)=\s*$")
+LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
+CHANGED_RATIO = 0.6
+
+
+def slugify(title: str) -> str:
+    """Reproduce the myst-parser heading anchor for one heading title."""
+    text = re.sub(r"`([^`]*)`", r"\1", title)
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    return re.sub(r"[^\w一-鿿\- ]", "", text.strip().lower().replace(" ", "-"))
+
+
+@dataclass
+class Page:
+    path: str
+    fences: list[tuple[str, str]] = field(default_factory=list)
+    rows: dict[str, list[str]] = field(default_factory=dict)
+    anchors: list[str] = field(default_factory=list)
+    links: list[tuple[int, str]] = field(default_factory=list)
+
+
+def parse_page(path: str, source: str) -> Page:
+    """Collect fenced blocks, table rows, anchors and links outside code fences."""
+    page = Page(path)
+    seen: dict[str, int] = {}
+    fence: str | None = None
+    info = ""
+    body: list[str] = []
+    for number, line in enumerate(source.replace("\r\n", "\n").split("\n"), start=1):
+        match = FENCE_RE.match(line)
+        if fence is None:
+            if match:
+                fence, info, body = match.group(1), match.group(2).strip(), []
+                continue
+            heading = HEADING_RE.match(line)
+            if heading:
+                slug = slugify(heading.group(2))
+                count = seen.get(slug, 0)
+                seen[slug] = count + 1
+                page.anchors.append(slug if count == 0 else f"{slug}-{count}")
+            target = MYST_TARGET_RE.match(line)
+            if target:
+                page.anchors.append(target.group(1))
+            page.anchors.extend(ID_RE.findall(line))
+            if TABLE_ROW_RE.match(line) and not TABLE_SEPARATOR_RE.match(line):
+                cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+                if cells and cells[0]:
+                    page.rows.setdefault(cells[0], []).append(" | ".join(cells))
+            for link in LINK_RE.findall(line):
+                page.links.append((number, link))
+        elif (
+            match
+            and match.group(1)[0] == fence[0]
+            and len(match.group(1)) >= len(fence)
+            and not match.group(2).strip()
+        ):
+            page.fences.append((info, "\n".join(body).rstrip("\n")))
+            fence = None
+        else:
+            body.append(line)
+    if fence is not None:
+        page.fences.append((info, "\n".join(body).rstrip("\n")))
+    return page
+
+
+class Tree:
+    """Read files from a git revision or from the working tree."""
+
+    def __init__(self, repo: Path, revision: str) -> None:
+        self.repo = repo
+        self.revision = revision
+
+    def read(self, path: str) -> str | None:
+        if self.revision == WORKTREE:
+            file = self.repo / path
+            return file.read_text(encoding="utf-8") if file.is_file() else None
+        result = subprocess.run(
+            ["git", "-C", str(self.repo), "show", f"{self.revision}:{path}"],
+            capture_output=True,
+        )
+        if result.returncode != 0:
+            return None
+        return result.stdout.decode("utf-8", errors="replace")
+
+    def exists(self, path: str) -> bool:
+        if self.revision == WORKTREE:
+            return (self.repo / path).exists()
+        result = subprocess.run(
+            ["git", "-C", str(self.repo), "cat-file", "-e", f"{self.revision}:{path}"],
+            capture_output=True,
+        )
+        return result.returncode == 0
+
+    def documents(self, root: str) -> list[str]:
+        if self.revision == WORKTREE:
+            base = self.repo / root
+            if not base.is_dir():
+                return []
+            return sorted(
+                p.relative_to(self.repo).as_posix()
+                for p in base.rglob("*")
+                if p.suffix in {".md", ".rst"} and "_build" not in p.parts
+            )
+        result = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(self.repo),
+                "ls-tree",
+                "-r",
+                "--name-only",
+                self.revision,
+                "--",
+                root,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        return sorted(
+            p for p in result.stdout.split("\n") if p.endswith((".md", ".rst"))
+        )
+
+
+@dataclass
+class Report:
+    failures: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+    def fail(self, message: str) -> None:
+        self.failures.append(message)
+
+    def warn(self, message: str) -> None:
+        self.warnings.append(message)
+
+    def note(self, message: str) -> None:
+        self.notes.append(message)
+
+
+def first_line(text: str) -> str:
+    for line in text.split("\n"):
+        if line.strip():
+            return line.strip()[:80]
+    return "<empty>"
+
+
+def compare_fences(base: Page, head_pages: list[Page], report: Report) -> None:
+    head_bodies = [body for page in head_pages for _, body in page.fences]
+    removed: list[tuple[str, str]] = []
+    for info, body in base.fences:
+        if body in head_bodies:
+            head_bodies.remove(body)
+        else:
+            removed.append((info, body))
+    added = list(head_bodies)
+    added_lines = {line for body in added for line in body.split("\n") if line.strip()}
+    for info, body in removed:
+        lines = [line for line in body.split("\n") if line.strip()]
+        if lines and all(line in added_lines for line in lines):
+            report.warn(
+                f"fenced block split or merged, every line kept ({info or 'no language'}): {first_line(body)}"
+            )
+            continue
+        best, ratio = None, 0.0
+        for candidate in added:
+            score = difflib.SequenceMatcher(None, body, candidate).ratio()
+            if score > ratio:
+                best, ratio = candidate, score
+        if best is not None and ratio >= CHANGED_RATIO:
+            added.remove(best)
+            diff = difflib.unified_diff(
+                body.split("\n"), best.split("\n"), "base", "head", lineterm="", n=0
+            )
+            detail = "\n      ".join(
+                line for line in diff if not line.startswith(("---", "+++"))
+            )
+            report.fail(
+                f"fenced block changed ({info or 'no language'}): {first_line(body)}\n      {detail}"
+            )
+        else:
+            report.warn(
+                f"fenced block removed ({info or 'no language'}): {first_line(body)}"
+            )
+    for body in added:
+        report.note(f"fenced block added: {first_line(body)}")
+
+
+def compare_rows(base: Page, head_pages: list[Page], report: Report) -> None:
+    head_rows: dict[str, list[str]] = {}
+    for page in head_pages:
+        for key, rows in page.rows.items():
+            head_rows.setdefault(key, []).extend(rows)
+    for key, rows in base.rows.items():
+        kept = head_rows.get(key, [])
+        for row in rows:
+            if row in kept:
+                kept.remove(row)
+            elif kept:
+                other = kept.pop(0)
+                report.fail(
+                    f"table row changed for {key}:\n      - {row}\n      + {other}"
+                )
+            else:
+                report.warn(f"table row removed: {row}")
+    for key, rows in head_rows.items():
+        for row in rows:
+            if row not in base.rows.get(key, []):
+                report.note(f"table row added: {row}")
+
+
+def split_link(link: str) -> tuple[str, str]:
+    path, _, fragment = link.partition("#")
+    return path, fragment
+
+
+def inbound_fragments(
+    tree: Tree, docs_root: str, page_path: str
+) -> dict[str, list[str]]:
+    """Map fragments other documents use for the page to the documents using them."""
+    stem = posixpath.splitext(posixpath.basename(page_path))[0]
+    pattern = re.compile(
+        rf"(?<![\w-]){re.escape(stem)}\.(?:md|html)#([A-Za-z0-9_.:-]+)"
+    )
+    found: dict[str, list[str]] = {}
+    for document in tree.documents(docs_root):
+        if document == page_path:
+            continue
+        text = tree.read(document) or ""
+        for fragment in pattern.findall(text):
+            found.setdefault(fragment, []).append(document)
+    return found
+
+
+def check_anchors(
+    base: Page, head: Page, tree: Tree, docs_root: str, report: Report
+) -> None:
+    head_anchors = set(head.anchors)
+    lost = [
+        anchor for anchor in dict.fromkeys(base.anchors) if anchor not in head_anchors
+    ]
+    inbound = inbound_fragments(tree, docs_root, head.path)
+    own = {
+        fragment
+        for _, link in head.links
+        for path, fragment in [split_link(link)]
+        if not path and fragment
+    }
+    for anchor in lost:
+        users = inbound.get(anchor, [])
+        if users:
+            report.fail(f"anchor #{anchor} removed but linked from {', '.join(users)}")
+        elif anchor in own:
+            report.fail(f"anchor #{anchor} removed but the page still links to it")
+        else:
+            report.warn(
+                f"anchor #{anchor} no longer defined (preserve it with <span id> if it was published)"
+            )
+    for fragment, users in sorted(inbound.items()):
+        if fragment not in head_anchors and fragment not in lost:
+            report.fail(
+                f"inbound link to #{fragment} from {', '.join(users)} has no target"
+            )
+    duplicates = {a for a in head.anchors if head.anchors.count(a) > 1}
+    for anchor in sorted(duplicates):
+        report.fail(f"anchor #{anchor} is defined more than once in the head page")
+
+
+def check_links(head: Page, tree: Tree, report: Report) -> None:
+    head_anchors = set(head.anchors)
+    page_dir = posixpath.dirname(head.path)
+    cache: dict[str, Page | None] = {}
+    for number, link in head.links:
+        path, fragment = split_link(link)
+        if re.match(r"^[a-z][a-z0-9+.-]*:", link, re.I) or link.startswith("//"):
+            continue
+        if not path:
+            if fragment and fragment not in head_anchors:
+                report.fail(
+                    f"line {number}: link #{fragment} has no target on the page"
+                )
+            continue
+        target = posixpath.normpath(posixpath.join(page_dir, path))
+        if not target.endswith((".md", ".rst")):
+            if not tree.exists(target):
+                report.fail(f"line {number}: link target {target} does not exist")
+            continue
+        if target not in cache:
+            source = tree.read(target)
+            cache[target] = parse_page(target, source) if source is not None else None
+        target_page = cache[target]
+        if target_page is None:
+            report.fail(f"line {number}: link target {target} does not exist")
+        elif (
+            fragment
+            and target.endswith(".md")
+            and fragment not in set(target_page.anchors)
+        ):
+            report.fail(f"line {number}: {target} has no anchor #{fragment}")
+
+
+def run(
+    repo: Path,
+    base_rev: str,
+    head_rev: str,
+    page_path: str,
+    extra: list[str],
+    docs_root: str,
+) -> Report:
+    report = Report()
+    base_tree, head_tree = Tree(repo, base_rev), Tree(repo, head_rev)
+    base_source = base_tree.read(page_path)
+    head_source = head_tree.read(page_path)
+    if head_source is None:
+        report.fail(f"{page_path} does not exist at {head_rev}")
+        return report
+    head = parse_page(page_path, head_source)
+    head_pages = [head]
+    for path in extra:
+        source = head_tree.read(path)
+        if source is None:
+            report.fail(f"{path} does not exist at {head_rev}")
+        else:
+            head_pages.append(parse_page(path, source))
+    if base_source is None:
+        report.note(f"{page_path} is new at {head_rev}; only the link checks apply")
+    else:
+        base = parse_page(page_path, base_source)
+        compare_fences(base, head_pages, report)
+        compare_rows(base, head_pages, report)
+        check_anchors(base, head, head_tree, docs_root, report)
+    check_links(head, head_tree, report)
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("base", help="merge base revision")
+    parser.add_argument(
+        "head", help=f"head revision, or {WORKTREE} for the working tree"
+    )
+    parser.add_argument("page", help="repository path of the refactored page")
+    parser.add_argument(
+        "extra", nargs="*", help="head paths that received moved material"
+    )
+    parser.add_argument(
+        "--repo", default=".", type=Path, help="repository root (default: .)"
+    )
+    parser.add_argument(
+        "--docs-root", default="docs", help="documentation root for inbound links"
+    )
+    args = parser.parse_args(argv)
+    report = run(
+        args.repo.resolve(), args.base, args.head, args.page, args.extra, args.docs_root
+    )
+    for title, items in (
+        ("FAIL", report.failures),
+        ("WARN", report.warnings),
+        ("INFO", report.notes),
+    ):
+        for item in items:
+            print(f"{title}: {item}")
+    print(
+        f"{len(report.failures)} failure(s), {len(report.warnings)} warning(s), "
+        f"{len(report.notes)} note(s) for {args.page} ({args.base} -> {args.head})"
+    )
+    return 1 if report.failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
