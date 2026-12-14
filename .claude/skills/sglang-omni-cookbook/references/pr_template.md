@@ -1,6 +1,6 @@
 # PR description template for a Cookbook refactor
 
-The repository's PR description check requires the `## Motivation` and `## Modifications` headings. Keep the other headings from `.github/pull_request_template.md`. Replace every bracketed placeholder; delete a bullet that does not apply rather than leaving it empty.
+The repository's PR description check requires the `## Motivation` and `## Modifications` headings. Keep the other headings from `.github/pull_request_template.md`. Replace every bracketed placeholder; delete a bullet that does not apply rather than leaving it empty. Fill the Docs Preview line after the preview comment appears for the final head, and update it after every push.
 
 ```markdown
 ## Motivation
@@ -30,7 +30,7 @@ Verification:
 - `scripts/check_doc_style.py` and `scripts/check_doc_headings.py`: pass.
 - Sphinx: [N] warnings on the merge base and [N] on this head, none for the page.
 - Inbound links: [list the pages that link here] still resolve.
-- Docs Preview: [side-by-side diff link once the comment appears].
+- Docs Preview: [side-by-side diff link] built from [sha]; [N moved, N changed, N removed, N added] blocks match the checker; links, old fragments and the sidebar checked on the rendered page. [Or: no preview; the merge base and head were built locally and compared with `.github/scripts/docs_diff.py`.]
 
 ## Benchmark & Profiling
 
