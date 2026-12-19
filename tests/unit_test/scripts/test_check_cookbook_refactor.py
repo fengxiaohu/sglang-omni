@@ -1,0 +1,366 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for the Cookbook refactor checker shipped with the cookbook skill."""
+
+from __future__ import annotations
+
+import importlib.util
+import subprocess
+from pathlib import Path
+
+import pytest
+
+SCRIPT = (
+    Path(__file__).resolve().parents[3]
+    / ".claude"
+    / "skills"
+    / "sglang-omni-cookbook"
+    / "scripts"
+    / "check_cookbook_refactor.py"
+)
+spec = importlib.util.spec_from_file_location("check_cookbook_refactor", SCRIPT)
+checker = importlib.util.module_from_spec(spec)
+assert spec.loader is not None
+spec.loader.exec_module(checker)
+
+BASE_PAGE = """# Demo ASR
+
+Intro. See [Tuning](#tuning) and [ASR usage](../basic_usage/asr.md#use-python).
+
+## Server Configuration
+
+```bash
+sgl-omni serve \\
+  --model-path demo/asr \\
+  --port 8000
+```
+
+## Request Parameters
+
+| Parameter | Default | Description |
+|---|---|---|
+| `file` | required | Audio file |
+| `language` | `auto` | Locale or `auto` |
+| `temperature` | `0` | Greedy only |
+
+## Tuning
+
+```bash
+curl http://localhost:8000/health
+```
+
+## Known Limitations
+
+- Transcription only.
+"""
+
+HEAD_PAGE = """# Demo ASR
+
+Intro. See [Tuning](#tuning) and [ASR usage](../basic_usage/asr.md#use-python).
+
+## Server Configuration
+
+```bash
+sgl-omni serve \\
+  --model-path demo/asr \\
+  --port 8000
+```
+
+## Request Parameters
+
+| Parameter | Default | Description |
+|---|---|---|
+| `language` | `auto` | Locale or `auto` |
+| `temperature` | `0` | Greedy only |
+
+## Tuning
+
+```bash
+curl http://localhost:8000/health
+```
+
+The response shape:
+
+```json
+{"text": "..."}
+```
+
+## Known Limitations
+
+- Transcription only.
+"""
+
+SHARED_GUIDE = """# ASR Model Usage
+
+## Use Python
+
+Client text.
+"""
+
+
+def test_slugify_matches_myst_anchors() -> None:
+    assert checker.slugify("Server Configuration") == "server-configuration"
+    assert (
+        checker.slugify("Streaming encoder CUDA graphs")
+        == "streaming-encoder-cuda-graphs"
+    )
+    assert checker.slugify("Use `--enable-realtime`") == "use---enable-realtime"
+    assert checker.slugify("Nemotron 3.5 ASR") == "nemotron-35-asr"
+    assert checker.slugify("[Link](x.md) and *emphasis*") == "link-and-emphasis"
+
+
+def test_parse_page_collects_fences_rows_anchors_and_links() -> None:
+    page = checker.parse_page("docs/cookbook/demo.md", BASE_PAGE)
+    assert [info for info, _ in page.fences] == ["bash", "bash"]
+    assert page.fences[0][1].startswith("sgl-omni serve")
+    assert set(page.rows) == {"`file`", "`language`", "`temperature`"}
+    assert page.rows["`file`"][0].header == ("Parameter", "Default", "Description")
+    assert page.rows["`file`"][0].cells == ("`file`", "required", "Audio file")
+    assert page.anchors == [
+        "demo-asr",
+        "server-configuration",
+        "request-parameters",
+        "tuning",
+        "known-limitations",
+    ]
+    assert [link for _, link in page.links] == [
+        "#tuning",
+        "../basic_usage/asr.md#use-python",
+    ]
+
+
+def test_duplicate_headings_get_numbered_anchors() -> None:
+    page = checker.parse_page(
+        "x.md", '# A\n\n## Notes\n\n## Notes\n\n<span id="kept"></span>\n'
+    )
+    assert page.anchors == ["a", "notes", "notes-1", "kept"]
+
+
+def test_headings_and_tables_inside_fences_are_ignored() -> None:
+    page = checker.parse_page(
+        "x.md", "# A\n\n```text\n## not a heading\n| a | b |\n```\n"
+    )
+    assert page.anchors == ["a"]
+    assert page.rows == {}
+    assert page.fences == [("text", "## not a heading\n| a | b |")]
+
+
+def test_header_rows_are_not_compared_as_rows() -> None:
+    base = checker.parse_page("p.md", "| Parameter | Type | Default |\n|---|---|---|\n")
+    head = checker.parse_page("p.md", "| Parameter | Default |\n|---|---|\n")
+    report = checker.Report()
+    checker.compare_rows(base, [head], report)
+    assert base.rows == {} and head.rows == {}
+    assert report.failures == [] and report.warnings == [] and report.notes == []
+
+
+def test_a_row_without_separator_is_kept_as_a_headerless_row() -> None:
+    page = checker.parse_page("p.md", "Text\n\n| `a` | 1 |\n\nMore\n")
+    assert page.rows == {"`a`": [checker.Row((), ("`a`", "1"))]}
+
+
+def test_compare_fences_reports_changed_split_removed_and_added() -> None:
+    base = checker.parse_page(
+        "p.md", "```bash\na\nb\n```\n\n```bash\nc --x\n```\n\n```bash\ngone\n```\n"
+    )
+    head = checker.parse_page(
+        "p.md",
+        "```bash\na\n```\n\n```bash\nb\n```\n\n```bash\nc --y\n```\n\n```json\n{}\n```\n",
+    )
+    report = checker.Report()
+    checker.compare_fences(base, [head], report)
+    assert any("changed" in f and "c --x" in f for f in report.failures)
+    assert len(report.failures) == 1
+    assert any("split or merged" in w for w in report.warnings)
+    assert any("removed" in w and "gone" in w for w in report.warnings)
+    assert any("added" in n and "{}" in n for n in report.notes)
+
+
+def test_compare_fences_ignores_trailing_blank_lines_and_counts_subpages() -> None:
+    base = checker.parse_page("p.md", "```bash\nrun\n\n```\n\n```bash\nmoved\n```\n")
+    head = checker.parse_page("p.md", "```bash\nrun\n```\n")
+    subpage = checker.parse_page("p/sub.md", "```bash\nmoved\n```\n")
+    report = checker.Report()
+    checker.compare_fences(base, [head, subpage], report)
+    assert report.failures == [] and report.warnings == [] and report.notes == []
+
+
+def test_compare_rows_reports_changed_removed_and_added() -> None:
+    base = checker.parse_page(
+        "p.md", "| k | v |\n|---|---|\n| `a` | 1 |\n| `b` | 2 |\n"
+    )
+    head = checker.parse_page(
+        "p.md", "| k | v |\n|---|---|\n| `a` | 9 |\n| `c` | 3 |\n"
+    )
+    report = checker.Report()
+    checker.compare_rows(base, [head], report)
+    assert len(report.failures) == 1 and "`a`" in report.failures[0]
+    assert report.warnings == ["table row removed: `b` | 2"]
+    assert report.notes == ["table row added: `c` | 3"]
+
+
+TYPED_TABLE = """| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `top_k` | int | `30` | Top-k sampling |
+| `top_p` | float | `0.8` | Top-p sampling |
+"""
+
+
+def test_compare_rows_fails_on_a_changed_value_column() -> None:
+    base = checker.parse_page("p.md", TYPED_TABLE)
+    head = checker.parse_page("p.md", TYPED_TABLE.replace("`30`", "`20`"))
+    report = checker.Report()
+    checker.compare_rows(base, [head], report)
+    assert len(report.failures) == 1
+    assert "`top_k` (default: `30` -> `20`)" in report.failures[0]
+    assert report.warnings == [] and report.notes == []
+
+
+def test_compare_rows_warns_on_a_changed_description() -> None:
+    base = checker.parse_page("p.md", TYPED_TABLE)
+    head = checker.parse_page(
+        "p.md", TYPED_TABLE.replace("Top-p sampling", "Nucleus sampling threshold")
+    )
+    report = checker.Report()
+    checker.compare_rows(base, [head], report)
+    assert report.failures == [] and report.notes == []
+    assert len(report.warnings) == 1
+    assert report.warnings[0].startswith("table row description changed for `top_p`")
+
+
+def test_compare_rows_matches_columns_by_title_and_prose_synonyms() -> None:
+    base = checker.parse_page("p.md", TYPED_TABLE)
+    head = checker.parse_page(
+        "p.md",
+        "| Parameter | Usage | Default value |\n|---|---|---|\n"
+        "| `top_k` | Top-k sampling | `30` |\n| `top_p` | Top-p sampling | `0.9` |\n",
+    )
+    report = checker.Report()
+    checker.compare_rows(base, [head], report)
+    assert len(report.failures) == 1
+    assert "`top_p` (default: `0.8` -> `0.9`)" in report.failures[0]
+    assert len(report.warnings) == 1
+    assert report.warnings[0].startswith("table column Type dropped")
+
+
+def test_compare_rows_notes_a_punctuation_only_description_change() -> None:
+    base = checker.parse_page("p.md", TYPED_TABLE)
+    head = checker.parse_page(
+        "p.md", TYPED_TABLE.replace("Top-k sampling |", "Top-k  sampling. |")
+    )
+    report = checker.Report()
+    checker.compare_rows(base, [head], report)
+    assert report.failures == [] and report.warnings == []
+    assert report.notes == [
+        "table row `top_k`: only punctuation or spacing changed in description"
+    ]
+
+
+def test_compare_rows_reports_a_dropped_column_once_per_table() -> None:
+    base = checker.parse_page("p.md", TYPED_TABLE)
+    head = checker.parse_page(
+        "p.md",
+        "| Parameter | Default | Description | Range |\n|---|---|---|---|\n"
+        "| `top_k` | `30` | Top-k sampling | 1-30 |\n| `top_p` | `0.8` | Top-p sampling | 0-1 |\n",
+    )
+    report = checker.Report()
+    checker.compare_rows(base, [head], report)
+    assert report.failures == []
+    assert report.warnings == [
+        "table column Type dropped from the table headed Parameter | Type | Default"
+        " | Description (2 matched row(s); values: int, float); confirm each value"
+        " is still stated or no longer applies"
+    ]
+    assert report.notes == [
+        "table column Range added to the table headed Parameter | Default |"
+        " Description | Range (2 matched row(s))"
+    ]
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    ).stdout.strip()
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    git(tmp_path, "init", "-q", "-b", "main")
+    git(tmp_path, "config", "user.email", "test@example.com")
+    git(tmp_path, "config", "user.name", "Test")
+    (tmp_path / "docs" / "cookbook").mkdir(parents=True)
+    (tmp_path / "docs" / "basic_usage").mkdir()
+    (tmp_path / "docs" / "cookbook" / "demo.md").write_text(BASE_PAGE, encoding="utf-8")
+    (tmp_path / "docs" / "basic_usage" / "asr.md").write_text(
+        SHARED_GUIDE, encoding="utf-8"
+    )
+    (tmp_path / "docs" / "index.md").write_text(
+        "See [tuning](cookbook/demo.md#tuning) and [params](cookbook/demo.md#request-parameters).\n",
+        encoding="utf-8",
+    )
+    git(tmp_path, "add", "-A")
+    git(tmp_path, "commit", "-q", "-m", "base")
+    git(tmp_path, "tag", "base")
+    return tmp_path
+
+
+def test_end_to_end_accepts_a_clean_refactor(repo: Path) -> None:
+    (repo / "docs" / "cookbook" / "demo.md").write_text(HEAD_PAGE, encoding="utf-8")
+    report = checker.run(
+        repo, "base", checker.WORKTREE, "docs/cookbook/demo.md", [], "docs"
+    )
+    assert report.failures == []
+    assert report.warnings == ["table row removed: `file` | required | Audio file"]
+    assert report.notes == ['fenced block added: {"text": "..."}']
+
+
+def test_end_to_end_fails_on_lost_linked_anchor_and_broken_link(repo: Path) -> None:
+    broken = HEAD_PAGE.replace("## Tuning", "## Performance").replace(
+        "../basic_usage/asr.md#use-python", "../basic_usage/asr.md#python"
+    )
+    (repo / "docs" / "cookbook" / "demo.md").write_text(broken, encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "head")
+    report = checker.run(repo, "base", "HEAD", "docs/cookbook/demo.md", [], "docs")
+    messages = "\n".join(report.failures)
+    assert "anchor #tuning removed but linked from docs/index.md" in messages
+    assert "docs/basic_usage/asr.md has no anchor #python" in messages
+    assert "link #tuning has no target on the page" in messages
+
+
+def test_end_to_end_reports_changed_command(repo: Path) -> None:
+    changed = BASE_PAGE.replace("--port 8000", "--port 8001")
+    (repo / "docs" / "cookbook" / "demo.md").write_text(changed, encoding="utf-8")
+    report = checker.run(
+        repo, "base", checker.WORKTREE, "docs/cookbook/demo.md", [], "docs"
+    )
+    assert len(report.failures) == 1
+    assert "fenced block changed (bash)" in report.failures[0]
+    assert (
+        "-  --port 8000" in report.failures[0]
+        and "+  --port 8001" in report.failures[0]
+    )
+
+
+def test_main_exit_status(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (repo / "docs" / "cookbook" / "demo.md").write_text(HEAD_PAGE, encoding="utf-8")
+    assert (
+        checker.main(
+            ["base", checker.WORKTREE, "docs/cookbook/demo.md", "--repo", str(repo)]
+        )
+        == 0
+    )
+    (repo / "docs" / "cookbook" / "demo.md").write_text(
+        BASE_PAGE.replace("8000", "9000"), encoding="utf-8"
+    )
+    assert (
+        checker.main(
+            ["base", checker.WORKTREE, "docs/cookbook/demo.md", "--repo", str(repo)]
+        )
+        == 1
+    )
+    out = capsys.readouterr().out
+    assert "FAIL: fenced block changed" in out
