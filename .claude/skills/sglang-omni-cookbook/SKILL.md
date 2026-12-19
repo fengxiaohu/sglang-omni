@@ -47,16 +47,36 @@ Start with the [repository documentation workflow](../../../docs/README.md). For
 
 Docs Preview deploys the Docs Check build of the pull request to `https://sgl-project.github.io/sglang-omni/pr-preview/pr-<number>/` and keeps one comment on the PR, headed **Docs preview**. The comment names the head sha it was built from and lists each rendered page that differs from the base, with a `rendered page` link and a `side-by-side diff` link. The diff shows the base and the pull request articles side by side, scrolling in step, with the added, removed, changed and moved blocks highlighted and counted. Review every refactor there before asking for approval. [The CI labels reference](../../../docs/developer_reference/ci_labels.md) has the full rules.
 
+Check first that previews are being deployed: `gh run list --repo sgl-project/sglang-omni --workflow docs-preview.yaml --limit 3`. Since #4530 merged, every run has ended in `startup_failure`, because the repository's Actions policy does not allow the workflow's `workflow_run` and `pull_request_target` triggers; #5253 and #5358 propose fixes. While runs fail, no PR gets a **Docs preview** comment and `/preview-docs` cannot help. Use the same rendered diff from Docs Check instead, as the last paragraph of this section describes, and skip steps 1 and 2.
+
 1. Get a preview. A docs-only PR from a repository owner, member or collaborator gets one at each Docs Check run, because the labeler adds `documentation`. A PR that also changes code, or one from another contributor, needs a maintainer to comment `/preview-docs` after Docs Check succeeds, or an authorized `approved-to-run-ci` label; ask for the command in your review request. A PR that leaves `docs/` unchanged has no preview.
 2. Check that the sha in the comment is the PR head. The comment is refreshed on every push, and GitHub Pages takes about a minute to publish. Review only the build of the head you ask reviewers to approve.
 3. Open the side-by-side diff of the model page and of each subpage that received material. Walk the highlighted blocks. A `moved` block carries the same text as before. A `changed` block changes wording only, never a command, flag, value or table cell. A `removed` block has a link to where its text now lives, or a reason in the PR description. An `added` block comes from a source file you read or from a recorded run. Compare the counts with the checker's warnings; a removed row or block the checker did not report means the checker was run on the wrong revision or the wrong page.
 4. On the rendered page, follow every link in the changed sections, including the shared-guide links, the **Advanced Guides** links and the old fragments from **Before you start**. Check that the sidebar lists only the model page for that Cookbook, on the page and on each subpage. Check that code blocks keep their shell continuations and that tables keep their columns.
 5. Record it. Put the diff link, the sha and what you verified on the **Docs Preview** line of the PR description, so reviewers start there. In a PR review, point at the rendered page when it shows the problem better than a source line does.
 
-The preview is built from unreviewed pull request content and is not an approval. It complements the checker, pre-commit, the documentation style checks and any hardware run, and replaces none of them. When no preview appears, build the HTML of the merge base and of the head with `make -C docs html`. Then run `python .github/scripts/docs_diff.py <base-html> <head-html> <out-dir>` for the same side-by-side view and read the pages the checker named. Say in the PR description which of the two you reviewed.
+The preview is built from unreviewed pull request content and is not an approval. It complements the checker, pre-commit, the documentation style checks and any hardware run, and replaces none of them.
+
+When no preview appears, take the diff from Docs Check. Every Docs Check run on a PR that changes `docs/` builds the base and the head and uploads both renderings with the diff as the `docs-html` artifact, kept for seven days. Download it from the run of your head and open `_diff/index.html`:
+
+```bash
+gh run list --repo sgl-project/sglang-omni --workflow docs-check.yaml --branch <branch> --limit 1
+gh run download <run-id> --repo sgl-project/sglang-omni -n docs-html -D /tmp/docs-html
+```
+
+Without a Docs Check run, build both revisions locally and run the same script:
+
+```bash
+git worktree add --detach ../omni-docs-base <merge-base>
+make -C ../omni-docs-base/docs html
+make -C docs html
+python .github/scripts/docs_diff.py ../omni-docs-base/docs/_build/html docs/_build/html /tmp/docs-diff
+```
+
+Read the pages the checker named. Say in the PR description which of the three you reviewed, and name the Docs Check run in the review request so reviewers can download the same artifact.
 
 ## Report
 
 For a refactor, write the PR description from [the template](references/pr_template.md): what moved and where it now lives, what model behavior the page still explains, the source file behind each kept default, the overlapping PRs and how they still merge, and which checks ran with their result. Separate what was verified from source and rendering from what ran on hardware. Link the PR from the tracker comment that claimed the page.
 
-For a PR review, report findings with a file and line, the reader impact, and a concrete fix. Run the checker on the PR head and quote its failures before reading prose. Then read the changed blocks in the Docs Preview side-by-side diff of that head, and ask for `/preview-docs` when the PR has no preview comment. Separate confirmed failures from unverified runtime claims.
+For a PR review, report findings with a file and line, the reader impact, and a concrete fix. Run the checker on the PR head and quote its failures before reading prose. Then read the changed blocks in the Docs Preview side-by-side diff of that head. When the PR has no preview comment, ask for `/preview-docs` if previews are being deployed, or read `_diff/` in the `docs-html` artifact of the head's Docs Check run. Separate confirmed failures from unverified runtime claims.
