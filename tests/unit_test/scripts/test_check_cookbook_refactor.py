@@ -242,6 +242,19 @@ def test_compare_rows_matches_columns_by_title_and_prose_synonyms() -> None:
     assert report.warnings[0].startswith("table column Type dropped")
 
 
+def test_compare_rows_notes_a_punctuation_only_description_change() -> None:
+    base = checker.parse_page("p.md", TYPED_TABLE)
+    head = checker.parse_page(
+        "p.md", TYPED_TABLE.replace("Top-k sampling |", "Top-k  sampling. |")
+    )
+    report = checker.Report()
+    checker.compare_rows(base, [head], report)
+    assert report.failures == [] and report.warnings == []
+    assert report.notes == [
+        "table row `top_k`: only punctuation or spacing changed in description"
+    ]
+
+
 def test_compare_rows_reports_a_dropped_column_once_per_table() -> None:
     base = checker.parse_page("p.md", TYPED_TABLE)
     head = checker.parse_page(

@@ -17,8 +17,9 @@ The script compares the base and head versions of the page and reports:
 
 * fenced code blocks that changed (fail), were removed (warn) or were added (info);
 * table rows whose first cell matches but whose value cells changed (fail),
-  rows whose description changed (warn), rows that disappeared (warn) and rows
-  that appeared (info). Cells are compared by column title, so a row keeps its
+  rows whose description changed (warn) or changed only in spacing or a
+  trailing full stop (info), rows that disappeared (warn) and rows that
+  appeared (info). Cells are compared by column title, so a row keeps its
   match when a column is reordered or dropped. Columns titled Description,
   Usage, Notes or similar hold descriptions; every other column holds values,
   such as the name, type or default;
@@ -325,17 +326,32 @@ def is_prose(name: str) -> bool:
     return name == "description" or name.startswith("description ")
 
 
-def cell_changes(row: Row, other: Row) -> tuple[list[str], list[str]]:
-    """Return the changed value cells and the changed prose cells of two rows."""
+def same_wording(old: str, new: str) -> bool:
+    """Treat whitespace and a trailing full stop, colon or semicolon as layout."""
+
+    def normalize(text: str) -> str:
+        return " ".join(text.split()).rstrip(".;:").rstrip()
+
+    return normalize(old) == normalize(new)
+
+
+def cell_changes(row: Row, other: Row) -> tuple[list[str], list[str], list[str]]:
+    """Return the changed value, description and punctuation-only cells of two rows."""
     before, after = columns(row), columns(other)
     values: list[str] = []
     prose: list[str] = []
+    layout: list[str] = []
     for name, old in before.items():
         if name not in after or after[name] == old:
             continue
         change = f"{name}: {old} -> {after[name]}"
-        (prose if is_prose(name) else values).append(change)
-    return values, prose
+        if not is_prose(name):
+            values.append(change)
+        elif same_wording(old, after[name]):
+            layout.append(name)
+        else:
+            prose.append(change)
+    return values, prose, layout
 
 
 def column_titles(row: Row) -> dict[str, str]:
@@ -391,7 +407,7 @@ def compare_rows(base: Page, head_pages: list[Page], report: Report) -> None:
                 if name not in before:
                     key_added = (other.header, title)
                     added[key_added] = added.get(key_added, 0) + 1
-            values, prose = cell_changes(row, other)
+            values, prose, layout = cell_changes(row, other)
             rows_diff = f"\n      - {row.text}\n      + {other.text}"
             if values:
                 report.fail(
@@ -399,6 +415,11 @@ def compare_rows(base: Page, head_pages: list[Page], report: Report) -> None:
                 )
             elif prose:
                 report.warn(f"table row description changed for {key}:{rows_diff}")
+            elif layout:
+                report.note(
+                    f"table row {key}: only punctuation or spacing changed in "
+                    f"{', '.join(layout)}"
+                )
     report_columns(dropped, added, report)
     for key, rows in head_rows.items():
         base_texts = {row.text for row in base.rows.get(key, [])}
