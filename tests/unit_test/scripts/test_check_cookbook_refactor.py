@@ -238,7 +238,29 @@ def test_compare_rows_matches_columns_by_title_and_prose_synonyms() -> None:
     checker.compare_rows(base, [head], report)
     assert len(report.failures) == 1
     assert "`top_p` (default: `0.8` -> `0.9`)" in report.failures[0]
-    assert report.warnings == []
+    assert len(report.warnings) == 1
+    assert report.warnings[0].startswith("table column Type dropped")
+
+
+def test_compare_rows_reports_a_dropped_column_once_per_table() -> None:
+    base = checker.parse_page("p.md", TYPED_TABLE)
+    head = checker.parse_page(
+        "p.md",
+        "| Parameter | Default | Description | Range |\n|---|---|---|---|\n"
+        "| `top_k` | `30` | Top-k sampling | 1-30 |\n| `top_p` | `0.8` | Top-p sampling | 0-1 |\n",
+    )
+    report = checker.Report()
+    checker.compare_rows(base, [head], report)
+    assert report.failures == []
+    assert report.warnings == [
+        "table column Type dropped from the table headed Parameter | Type | Default"
+        " | Description (2 matched row(s); values: int, float); confirm each value"
+        " is still stated or no longer applies"
+    ]
+    assert report.notes == [
+        "table column Range added to the table headed Parameter | Default |"
+        " Description | Range (2 matched row(s))"
+    ]
 
 
 def git(repo: Path, *args: str) -> str:

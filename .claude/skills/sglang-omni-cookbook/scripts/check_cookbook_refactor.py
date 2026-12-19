@@ -22,6 +22,8 @@ The script compares the base and head versions of the page and reports:
   match when a column is reordered or dropped. Columns titled Description,
   Usage, Notes or similar hold descriptions; every other column holds values,
   such as the name, type or default;
+* table columns that a matched row lost (warn, once per table, with the values
+  that column held) or gained (info);
 * heading slugs and explicit ``id`` anchors that the head no longer defines
   (warn), and among those the ones another document or the page itself still
   links to (fail);
@@ -336,7 +338,35 @@ def cell_changes(row: Row, other: Row) -> tuple[list[str], list[str]]:
     return values, prose
 
 
+def column_titles(row: Row) -> dict[str, str]:
+    titles = row.header or tuple(column_names(row))
+    return dict(zip(column_names(row), titles))
+
+
+def report_columns(
+    dropped: dict[tuple[tuple[str, ...], str], list[str]],
+    added: dict[tuple[tuple[str, ...], str], int],
+    report: Report,
+) -> None:
+    """Report each dropped or added column once per table instead of per row."""
+    for (header, title), cells in dropped.items():
+        values = list(dict.fromkeys(cell for cell in cells if cell))
+        shown = ", ".join(values[:6]) + (", ..." if len(values) > 6 else "")
+        report.warn(
+            f"table column {title} dropped from the table headed "
+            f"{' | '.join(header)} ({len(cells)} matched row(s); values: "
+            f"{shown or 'none'}); confirm each value is still stated or no longer applies"
+        )
+    for (header, title), count in added.items():
+        report.note(
+            f"table column {title} added to the table headed "
+            f"{' | '.join(header)} ({count} matched row(s))"
+        )
+
+
 def compare_rows(base: Page, head_pages: list[Page], report: Report) -> None:
+    dropped: dict[tuple[tuple[str, ...], str], list[str]] = {}
+    added: dict[tuple[tuple[str, ...], str], int] = {}
     head_rows: dict[str, list[Row]] = {}
     for page in head_pages:
         for key, rows in page.rows.items():
@@ -353,6 +383,14 @@ def compare_rows(base: Page, head_pages: list[Page], report: Report) -> None:
                 continue
             other = min(kept, key=lambda candidate: len(cell_changes(row, candidate)[0]))
             kept.remove(other)
+            before, after = columns(row), columns(other)
+            for name, title in column_titles(row).items():
+                if name not in after:
+                    dropped.setdefault((row.header, title), []).append(before[name])
+            for name, title in column_titles(other).items():
+                if name not in before:
+                    key_added = (other.header, title)
+                    added[key_added] = added.get(key_added, 0) + 1
             values, prose = cell_changes(row, other)
             rows_diff = f"\n      - {row.text}\n      + {other.text}"
             if values:
@@ -361,6 +399,7 @@ def compare_rows(base: Page, head_pages: list[Page], report: Report) -> None:
                 )
             elif prose:
                 report.warn(f"table row description changed for {key}:{rows_diff}")
+    report_columns(dropped, added, report)
     for key, rows in head_rows.items():
         base_texts = {row.text for row in base.rows.get(key, [])}
         for row in rows:
