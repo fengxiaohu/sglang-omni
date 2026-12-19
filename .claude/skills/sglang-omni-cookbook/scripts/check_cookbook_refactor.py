@@ -16,8 +16,12 @@ blocks and rows found there count as kept rather than removed:
 The script compares the base and head versions of the page and reports:
 
 * fenced code blocks that changed (fail), were removed (warn) or were added (info);
-* table rows whose first cell matches but whose other cells changed (fail),
-  rows that disappeared (warn) and rows that appeared (info);
+* table rows whose first cell matches but whose value cells changed (fail),
+  rows whose description changed (warn), rows that disappeared (warn) and rows
+  that appeared (info). Cells are compared by column title, so a row keeps its
+  match when a column is reordered or dropped. Columns titled Description,
+  Usage, Notes or similar hold descriptions; every other column holds values,
+  such as the name, type or default;
 * heading slugs and explicit ``id`` anchors that the head no longer defines
   (warn), and among those the ones another document or the page itself still
   links to (fail);
@@ -49,6 +53,25 @@ ID_RE = re.compile(r"""<[a-zA-Z][^>]*\sid=["']([^"']+)["']""")
 MYST_TARGET_RE = re.compile(r"^\(([^)\s]+)\)=\s*$")
 LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
 CHANGED_RATIO = 0.6
+# Header titles of columns that explain a row rather than state a value. A
+# change in one of them is a wording change for a reviewer to confirm; a change
+# in any other column, such as the name, type or default, changes behavior.
+PROSE_COLUMNS = {
+    "behavior",
+    "behaviour",
+    "comment",
+    "comments",
+    "description",
+    "details",
+    "effect",
+    "explanation",
+    "meaning",
+    "notes",
+    "purpose",
+    "remarks",
+    "usage",
+}
+COLUMN_ALIASES = {"default value": "default", "parameter name": "parameter"}
 
 
 def slugify(title: str) -> str:
@@ -273,8 +296,48 @@ def compare_fences(base: Page, head_pages: list[Page], report: Report) -> None:
         report.note(f"fenced block added: {first_line(body)}")
 
 
+def column_names(row: Row) -> list[str]:
+    """Name each cell of a row by its column title, so tables compare by column."""
+    if not row.header:
+        return [f"column {index}" for index in range(1, len(row.cells) + 1)]
+    names: list[str] = []
+    counts: dict[str, int] = {}
+    for index, title in enumerate(row.header, start=1):
+        name = " ".join(re.sub(r"[`*]", "", title).lower().split())
+        name = COLUMN_ALIASES.get(name, name)
+        if name in PROSE_COLUMNS:
+            name = "description"
+        name = name or f"column {index}"
+        counts[name] = counts.get(name, 0) + 1
+        names.append(name if counts[name] == 1 else f"{name} {counts[name]}")
+    return names
+
+
+def columns(row: Row) -> dict[str, str]:
+    names = column_names(row)
+    cells = list(row.cells) + [""] * (len(names) - len(row.cells))
+    return dict(zip(names, cells))
+
+
+def is_prose(name: str) -> bool:
+    return name == "description" or name.startswith("description ")
+
+
+def cell_changes(row: Row, other: Row) -> tuple[list[str], list[str]]:
+    """Return the changed value cells and the changed prose cells of two rows."""
+    before, after = columns(row), columns(other)
+    values: list[str] = []
+    prose: list[str] = []
+    for name, old in before.items():
+        if name not in after or after[name] == old:
+            continue
+        change = f"{name}: {old} -> {after[name]}"
+        (prose if is_prose(name) else values).append(change)
+    return values, prose
+
+
 def compare_rows(base: Page, head_pages: list[Page], report: Report) -> None:
-    head_rows: dict[str, list[str]] = {}
+    head_rows: dict[str, list[Row]] = {}
     for page in head_pages:
         for key, rows in page.rows.items():
             head_rows.setdefault(key, []).extend(rows)
@@ -284,13 +347,20 @@ def compare_rows(base: Page, head_pages: list[Page], report: Report) -> None:
             same = next((other for other in kept if other.text == row.text), None)
             if same is not None:
                 kept.remove(same)
-            elif kept:
-                other = kept.pop(0)
-                report.fail(
-                    f"table row changed for {key}:\n      - {row.text}\n      + {other.text}"
-                )
-            else:
+                continue
+            if not kept:
                 report.warn(f"table row removed: {row.text}")
+                continue
+            other = min(kept, key=lambda candidate: len(cell_changes(row, candidate)[0]))
+            kept.remove(other)
+            values, prose = cell_changes(row, other)
+            rows_diff = f"\n      - {row.text}\n      + {other.text}"
+            if values:
+                report.fail(
+                    f"table row changed for {key} ({'; '.join(values)}):{rows_diff}"
+                )
+            elif prose:
+                report.warn(f"table row description changed for {key}:{rows_diff}")
     for key, rows in head_rows.items():
         base_texts = {row.text for row in base.rows.get(key, [])}
         for row in rows:

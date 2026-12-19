@@ -198,6 +198,49 @@ def test_compare_rows_reports_changed_removed_and_added() -> None:
     assert report.notes == ["table row added: `c` | 3"]
 
 
+TYPED_TABLE = """| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `top_k` | int | `30` | Top-k sampling |
+| `top_p` | float | `0.8` | Top-p sampling |
+"""
+
+
+def test_compare_rows_fails_on_a_changed_value_column() -> None:
+    base = checker.parse_page("p.md", TYPED_TABLE)
+    head = checker.parse_page("p.md", TYPED_TABLE.replace("`30`", "`20`"))
+    report = checker.Report()
+    checker.compare_rows(base, [head], report)
+    assert len(report.failures) == 1
+    assert "`top_k` (default: `30` -> `20`)" in report.failures[0]
+    assert report.warnings == [] and report.notes == []
+
+
+def test_compare_rows_warns_on_a_changed_description() -> None:
+    base = checker.parse_page("p.md", TYPED_TABLE)
+    head = checker.parse_page(
+        "p.md", TYPED_TABLE.replace("Top-p sampling", "Nucleus sampling threshold")
+    )
+    report = checker.Report()
+    checker.compare_rows(base, [head], report)
+    assert report.failures == [] and report.notes == []
+    assert len(report.warnings) == 1
+    assert report.warnings[0].startswith("table row description changed for `top_p`")
+
+
+def test_compare_rows_matches_columns_by_title_and_prose_synonyms() -> None:
+    base = checker.parse_page("p.md", TYPED_TABLE)
+    head = checker.parse_page(
+        "p.md",
+        "| Parameter | Usage | Default value |\n|---|---|---|\n"
+        "| `top_k` | Top-k sampling | `30` |\n| `top_p` | Top-p sampling | `0.9` |\n",
+    )
+    report = checker.Report()
+    checker.compare_rows(base, [head], report)
+    assert len(report.failures) == 1
+    assert "`top_p` (default: `0.8` -> `0.9`)" in report.failures[0]
+    assert report.warnings == []
+
+
 def git(repo: Path, *args: str) -> str:
     return subprocess.run(
         ["git", "-C", str(repo), *args],
