@@ -46,6 +46,38 @@ Treat a buffered multimodal request, SSE output, and a persistent realtime sessi
 
 For the speech tuning split, keep the model page as the sidebar entry and the three direct links from the speech chunking, Code2Wav execution, and speech stage placement summaries to their sections in the tuning guide. Preserve the original section fragments on the model page. [Sidebar review](https://github.com/sgl-project/sglang-omni/pull/4214#issuecomment-7078224734)
 
+## Omni workflow
+
+The Omni batch of the tracker covers MiniCPM-o, Ming-Omni, Ming-3.0-audio-flash, LLaDA2.0-Uni and Cosmos3 Nano. Qwen3-Omni is the reference page. This section is drawn from Omni Model Usage, the Qwen3-Omni refactors and the current pages, not from a merged refactor of another Omni page; update it after the first one lands.
+
+**Map the routes first.** An omni page often serves more than one route. MiniCPM-o serves chat, `/v1/audio/speech` and `/v1/realtime`. Ming-3.0-audio-flash adds `/v1/audio/transcriptions`, and LLaDA2.0-Uni and Cosmos3 Nano add image, video or action generation. List every route the page documents with the guide that owns its protocol:
+
+- `/v1/chat/completions`: [Omni Model Usage](../../../../docs/basic_usage/omni.md).
+- `/v1/audio/speech`: [TTS Model Usage](../../../../docs/basic_usage/tts.md).
+- `/v1/audio/transcriptions`: [ASR Model Usage](../../../../docs/basic_usage/asr.md).
+- The native image, video and action routes: [Native Media Routes](../../../../docs/basic_usage/native_media_routes.md).
+- `/v1/realtime`: the Realtime Interaction section of Omni Model Usage, or the [Full-Duplex Guide](../../../../docs/developer_reference/full_duplex_guide.md) for a native full-duplex model.
+
+A route with no owning guide keeps its examples on the model page. Put the map in the introduction as a table of mode, endpoint and use, as MiniCPM-o does.
+
+**The first request.** Start the default server and wait for `curl -fS http://localhost:8000/health` to return HTTP 200. Send one `/v1/chat/completions` request with `"modalities": ["text"]` and a repository test asset, such as `tests/data/cars.jpg` in `images`. When the default launch starts the speech stages, add one request with `"modalities": ["text", "audio"]` and `"audio": {"format": "wav"}`. Decode `choices[0].message.audio.data` to `reply.wav`, so the speech result is observable. Say which launch command serves speech. On a text-only server, a speech request returns HTTP 200 with no audio and no error. Name the substitutions the shared examples need: they use `qwen3-omni` as the model and port 8008, while most model pages launch on port 8000.
+
+**What belongs in Omni Model Usage.** The chat request shape with `messages`, `modalities` and the top-level `images`, `audios` and `videos` lists. The text, image, audio and video input examples, and speech output as base64 `message.audio.data`. The SSE format and client, including error events and the closing `data: [DONE]`. The realtime concepts: turn-based, streaming cascade, native full duplex, and barge-in. The global and per-stage memory flags, the `/health` and warmup rules, the common request parameters, and the shared error codes. The cookbook links each of these by section anchor and does not repeat them.
+
+**What stays with the model.** Everything that depends on the checkpoint or its pipeline:
+
+- the supported inputs and outputs, and which launch serves them. Ming-Omni has text, speech and streaming-speech variants, each with its own entry point;
+- the stage names, placement, tensor parallelism and memory defaults, read from the pipeline config. `stage_sampling`, per-stage flags and `max_running_requests` use those names;
+- the voices, whether `audio.ref_audio` and `audio.transcript` are supported, and the output sample rate, such as 44.1 kHz for Ming-Omni;
+- whether SSE streams audio in chunks or sends it once after generation, which depends on the pipeline having streaming stages;
+- the video defaults and `use_audio_in_video` behavior, and the warmup request shape;
+- which realtime protocol and events the deployment implements;
+- the speculative decoding rules, including the fields a draft rejects with HTTP 400, and the platform sections.
+
+**Three output paths that readers confuse.** A buffered chat request returns the text and the whole audio in one response. `stream: true` on the same endpoint returns SSE deltas for that one request. Each audio chunk is a complete container, and the client cannot send more input. `/v1/realtime` keeps a WebSocket session open for continuous input and output. Its events depend on the deployment: the Qwen3-Omni speech pipeline is turn-based with server-side turn detection, the Qwen3-Omni session profile keeps KV state, and MiniCPM-o is native full duplex. Say which of the three the model supports and link the matching section.
+
+**Checks particular to omni pages.** Qwen3-Omni and Ming-Omni generate launch commands with a `{raw} html` selector. The checker compares that block like any fenced block, so keep it byte-identical unless the change is the point of the PR. Verify that the commands the selector generates still match the compatibility matrix and the pipeline variants the page describes. Ming-Omni repeats the shared input examples for text, image and text, audio and image, video, and streaming speech. Keep one first request on the page and link the rest with their substitutions. Keep the Ming-specific voice, tokenizer fallback and `talker/` asset notes on the page.
+
 ## Zonos3
 
 Use a compact page when it already explains the model well. Zonos3 keeps a launch command and text-only request on the page. It links to shared cloning, streaming, and SDK examples while stating the fields to adapt. It keeps the optional reference audio, transcript handling, 44.1 kHz PCM output, and model-specific limitations together with the recipe. This is a practical pattern for a model with one main serving path. [Cookbook at release](https://github.com/sgl-project/sglang-omni/blob/65f23ccc1/docs/cookbook/zonos3.md) · [Zonos3 release PR](https://github.com/sgl-project/sglang-omni/pull/3738)
