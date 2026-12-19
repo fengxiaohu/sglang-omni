@@ -2,7 +2,7 @@
 name: sglang-omni-cookbook
 description: Refactor or review SGLang-Omni model Cookbooks under docs/cookbook. Use for shortening the path to a first result, reusing shared API examples, relocating advanced material, and checking that documentation changes preserve serving behavior and published links.
 metadata:
-  version: "0.3"
+  version: "0.4"
 ---
 
 # SGLang-Omni Cookbook
