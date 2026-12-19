@@ -112,7 +112,9 @@ def test_parse_page_collects_fences_rows_anchors_and_links() -> None:
     page = checker.parse_page("docs/cookbook/demo.md", BASE_PAGE)
     assert [info for info, _ in page.fences] == ["bash", "bash"]
     assert page.fences[0][1].startswith("sgl-omni serve")
-    assert set(page.rows) == {"Parameter", "`file`", "`language`", "`temperature`"}
+    assert set(page.rows) == {"`file`", "`language`", "`temperature`"}
+    assert page.rows["`file`"][0].header == ("Parameter", "Default", "Description")
+    assert page.rows["`file`"][0].cells == ("`file`", "required", "Audio file")
     assert page.anchors == [
         "demo-asr",
         "server-configuration",
@@ -140,6 +142,20 @@ def test_headings_and_tables_inside_fences_are_ignored() -> None:
     assert page.anchors == ["a"]
     assert page.rows == {}
     assert page.fences == [("text", "## not a heading\n| a | b |")]
+
+
+def test_header_rows_are_not_compared_as_rows() -> None:
+    base = checker.parse_page("p.md", "| Parameter | Type | Default |\n|---|---|---|\n")
+    head = checker.parse_page("p.md", "| Parameter | Default |\n|---|---|\n")
+    report = checker.Report()
+    checker.compare_rows(base, [head], report)
+    assert base.rows == {} and head.rows == {}
+    assert report.failures == [] and report.warnings == [] and report.notes == []
+
+
+def test_a_row_without_separator_is_kept_as_a_headerless_row() -> None:
+    page = checker.parse_page("p.md", "Text\n\n| `a` | 1 |\n\nMore\n")
+    assert page.rows == {"`a`": [checker.Row((), ("`a`", "1"))]}
 
 
 def test_compare_fences_reports_changed_split_removed_and_added() -> None:

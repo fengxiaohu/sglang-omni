@@ -59,11 +59,23 @@ def slugify(title: str) -> str:
     return re.sub(r"[^\w一-鿿\- ]", "", text.strip().lower().replace(" ", "-"))
 
 
+@dataclass(frozen=True)
+class Row:
+    """One table body row and the header of the table it belongs to."""
+
+    header: tuple[str, ...]
+    cells: tuple[str, ...]
+
+    @property
+    def text(self) -> str:
+        return " | ".join(self.cells)
+
+
 @dataclass
 class Page:
     path: str
     fences: list[tuple[str, str]] = field(default_factory=list)
-    rows: dict[str, list[str]] = field(default_factory=dict)
+    rows: dict[str, list[Row]] = field(default_factory=dict)
     anchors: list[str] = field(default_factory=list)
     links: list[tuple[int, str]] = field(default_factory=list)
 
@@ -75,8 +87,20 @@ def parse_page(path: str, source: str) -> Page:
     fence: str | None = None
     info = ""
     body: list[str] = []
+    header: tuple[str, ...] = ()
+    pending: list[str] | None = None
+    in_table = False
+
+    def add_row(cells: list[str], row_header: tuple[str, ...]) -> None:
+        if cells and cells[0]:
+            page.rows.setdefault(cells[0], []).append(Row(row_header, tuple(cells)))
+
     for number, line in enumerate(source.replace("\r\n", "\n").split("\n"), start=1):
         match = FENCE_RE.match(line)
+        if fence is None and not TABLE_ROW_RE.match(line):
+            if pending is not None:
+                add_row(pending, ())
+            header, pending, in_table = (), None, False
         if fence is None:
             if match:
                 fence, info, body = match.group(1), match.group(2).strip(), []
@@ -91,10 +115,21 @@ def parse_page(path: str, source: str) -> Page:
             if target:
                 page.anchors.append(target.group(1))
             page.anchors.extend(ID_RE.findall(line))
-            if TABLE_ROW_RE.match(line) and not TABLE_SEPARATOR_RE.match(line):
-                cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-                if cells and cells[0]:
-                    page.rows.setdefault(cells[0], []).append(" | ".join(cells))
+            if TABLE_ROW_RE.match(line):
+                if TABLE_SEPARATOR_RE.match(line):
+                    if pending is not None:
+                        header, pending = tuple(pending), None
+                else:
+                    cells = [
+                        cell.strip() for cell in line.strip().strip("|").split("|")
+                    ]
+                    if not in_table:
+                        pending, in_table = cells, True
+                    else:
+                        if pending is not None:
+                            add_row(pending, ())
+                            pending = None
+                        add_row(cells, header)
             for link in LINK_RE.findall(line):
                 page.links.append((number, link))
         elif (
@@ -109,6 +144,8 @@ def parse_page(path: str, source: str) -> Page:
             body.append(line)
     if fence is not None:
         page.fences.append((info, "\n".join(body).rstrip("\n")))
+    elif pending is not None:
+        add_row(pending, ())
     return page
 
 
@@ -244,19 +281,21 @@ def compare_rows(base: Page, head_pages: list[Page], report: Report) -> None:
     for key, rows in base.rows.items():
         kept = head_rows.get(key, [])
         for row in rows:
-            if row in kept:
-                kept.remove(row)
+            same = next((other for other in kept if other.text == row.text), None)
+            if same is not None:
+                kept.remove(same)
             elif kept:
                 other = kept.pop(0)
                 report.fail(
-                    f"table row changed for {key}:\n      - {row}\n      + {other}"
+                    f"table row changed for {key}:\n      - {row.text}\n      + {other.text}"
                 )
             else:
-                report.warn(f"table row removed: {row}")
+                report.warn(f"table row removed: {row.text}")
     for key, rows in head_rows.items():
+        base_texts = {row.text for row in base.rows.get(key, [])}
         for row in rows:
-            if row not in base.rows.get(key, []):
-                report.note(f"table row added: {row}")
+            if row.text not in base_texts:
+                report.note(f"table row added: {row.text}")
 
 
 def split_link(link: str) -> tuple[str, str]:
