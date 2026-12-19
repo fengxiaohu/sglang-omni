@@ -16,7 +16,8 @@ Start with the [repository documentation workflow](../../../docs/README.md). For
 1. Claim the page with a comment on [the Cookbook tracker](https://github.com/sgl-project/sglang-omni/issues/3926) that names the page, the branch, and the shared guide it will reuse. Check first that no open PR already refactors it.
 2. List the open PRs that touch the same file: `gh pr list --state open --search "<path>"` and `git log origin/main.. -- <path>` on their branches. Keep the paragraph or heading each one edits byte-identical so both changes merge, and confirm with `git merge-tree --write-tree origin/main <their-head>` after your edit. Name those PRs in your PR description.
 3. List the pages that link into this one, with and without fragments: `git grep -n "<page-stem>\.\(md\|html\)" -- docs`. Every fragment in that list must still resolve when you are done, through a kept heading or a `<span id>`.
-4. Read every default and limit you will keep from its source, not from the old page: the stage or factory config dataclass for `--<stage>.factory.*` options, the request builder for which fields are rejected, and the transcription or speech adapter for the response shape. Note the file for each number so the PR description can cite it.
+4. Read [the documentation conventions](../../../scripts/docs_review/memory.md) that maintainers enforce in review, for example that cookbooks link to the installation guide instead of pinning platform software versions.
+5. Read every default and limit you will keep from its source, not from the old page: the stage or factory config dataclass for `--<stage>.factory.*` options, the request builder for which fields are rejected, and the transcription or speech adapter for the response shape. Note the file for each number so the PR description can cite it.
 
 ## Edit the path to a first result
 
