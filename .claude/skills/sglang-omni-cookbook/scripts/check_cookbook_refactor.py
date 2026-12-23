@@ -28,7 +28,9 @@ The script compares the base and head versions of the page and reports:
 * heading slugs and explicit ``id`` anchors that the head no longer defines
   (warn), and among those the ones another document or the page itself still
   links to (fail);
-* relative links in the head page whose file or fragment does not resolve (fail).
+* on the page and on every named subpage, new or not, anchors defined twice
+  and relative links whose file or fragment does not resolve (fail). Each of
+  these messages names the page.
 
 Removed blocks and rows are warnings because a D8 refactor may delete a copy
 that a shared guide already owns. Confirm each one in the PR description.
@@ -519,45 +521,47 @@ def check_anchors(
             report.fail(
                 f"inbound link to #{fragment} from {', '.join(users)} has no target"
             )
-    duplicates = {a for a in head.anchors if head.anchors.count(a) > 1}
+
+
+def check_duplicate_anchors(page: Page, report: Report) -> None:
+    duplicates = {a for a in page.anchors if page.anchors.count(a) > 1}
     for anchor in sorted(duplicates):
-        report.fail(f"anchor #{anchor} is defined more than once in the head page")
+        report.fail(f"anchor #{anchor} is defined more than once in {page.path}")
 
 
-def check_links(head: Page, tree: Tree, report: Report) -> None:
-    head_anchors = set(head.anchors)
-    page_dir = posixpath.dirname(head.path)
+def check_links(page: Page, tree: Tree, report: Report) -> None:
+    anchors = set(page.anchors)
+    page_dir = posixpath.dirname(page.path)
     cache: dict[str, Page | None] = {}
-    for number, link in head.links:
+    for number, link in page.links:
+        where = f"{page.path} line {number}"
         path, fragment = split_link(link)
         if re.match(r"^[a-z][a-z0-9+.-]*:", link, re.I) or link.startswith("//"):
             continue
         if not path:
-            if fragment and fragment not in head_anchors:
-                report.fail(
-                    f"line {number}: link #{fragment} has no target on the page"
-                )
+            if fragment and fragment not in anchors:
+                report.fail(f"{where}: link #{fragment} has no target on the page")
             continue
         target = posixpath.normpath(posixpath.join(page_dir, path))
         if target == ".." or target.startswith("../"):
-            report.fail(f"line {number}: link target {path} is outside the repository")
+            report.fail(f"{where}: link target {path} is outside the repository")
             continue
         if not target.endswith((".md", ".rst")):
             if not tree.exists(target):
-                report.fail(f"line {number}: link target {target} does not exist")
+                report.fail(f"{where}: link target {target} does not exist")
             continue
         if target not in cache:
             source = tree.read(target)
             cache[target] = parse_page(target, source) if source is not None else None
         target_page = cache[target]
         if target_page is None:
-            report.fail(f"line {number}: link target {target} does not exist")
+            report.fail(f"{where}: link target {target} does not exist")
         elif (
             fragment
             and target.endswith(".md")
             and fragment not in set(target_page.anchors)
         ):
-            report.fail(f"line {number}: {target} has no anchor #{fragment}")
+            report.fail(f"{where}: {target} has no anchor #{fragment}")
 
 
 def run(
@@ -584,13 +588,19 @@ def run(
         else:
             head_pages.append(parse_page(path, source))
     if base_source is None:
-        report.note(f"{page_path} is new at {head_rev}; only the link checks apply")
+        report.note(
+            f"{page_path} does not exist at {base_rev}; it is checked as a new page, "
+            "so only the link and duplicate anchor checks apply"
+        )
     else:
         base = parse_page(page_path, base_source)
         compare_fences(base, head_pages, report)
         compare_rows(base, head_pages, report)
         check_anchors(base, head, head_tree, docs_root, report)
-    check_links(head, head_tree, report)
+    # Every head page is published, whether or not it existed at the base.
+    for page in head_pages:
+        check_duplicate_anchors(page, report)
+        check_links(page, head_tree, report)
     return report
 
 

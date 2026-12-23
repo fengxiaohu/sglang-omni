@@ -387,3 +387,46 @@ def test_an_unknown_base_stops_the_check(
     assert "ERROR: nonexistent-base is not a commit" in captured.err
     assert "nothing was compared" in captured.err
     assert captured.out == ""
+
+
+def test_a_page_absent_at_a_valid_base_is_checked_as_new(repo: Path) -> None:
+    (repo / "docs" / "cookbook" / "fresh.md").write_text(
+        "# Fresh\n\n```bash\nrun\n```\n", encoding="utf-8"
+    )
+    report = checker.run(
+        repo, "base", checker.WORKTREE, "docs/cookbook/fresh.md", [], "docs"
+    )
+    assert report.failures == [] and report.warnings == []
+    assert report.notes == [
+        "docs/cookbook/fresh.md does not exist at base; it is checked as a new page,"
+        " so only the link and duplicate anchor checks apply"
+    ]
+
+
+def test_every_head_page_gets_link_and_duplicate_anchor_checks(repo: Path) -> None:
+    subpage = repo / "docs" / "cookbook" / "demo" / "tuning.md"
+    subpage.parent.mkdir()
+    subpage.write_text(
+        '# Tuning\n\nSee [missing](missing.md).\n\n## Setup\n\n<span id="setup"></span>\n',
+        encoding="utf-8",
+    )
+    (repo / "docs" / "cookbook" / "fresh.md").write_text(
+        '# Fresh\n\n## Notes\n\n<span id="notes"></span>\n[x](#nowhere)\n',
+        encoding="utf-8",
+    )
+    sub = "docs/cookbook/demo/tuning.md"
+    report = checker.run(
+        repo, "base", checker.WORKTREE, "docs/cookbook/demo.md", [sub], "docs"
+    )
+    assert report.failures == [
+        "anchor #setup is defined more than once in docs/cookbook/demo/tuning.md",
+        "docs/cookbook/demo/tuning.md line 3: link target"
+        " docs/cookbook/demo/missing.md does not exist",
+    ]
+    report = checker.run(
+        repo, "base", checker.WORKTREE, "docs/cookbook/fresh.md", [], "docs"
+    )
+    assert report.failures == [
+        "anchor #notes is defined more than once in docs/cookbook/fresh.md",
+        "docs/cookbook/fresh.md line 6: link #nowhere has no target on the page",
+    ]
