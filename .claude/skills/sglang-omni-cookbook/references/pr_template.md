@@ -15,7 +15,7 @@ The repository's PR description check requires the `## Motivation` and `## Modif
 - Moves [tuning | platform | benchmark] material to [subpage paths] linked from Advanced Guides, with `<span id>` anchors for the old headings.
 - Behavior changes: none. Every command, option value and default is byte-identical to the current page. [Or list each changed command, flag or default, why it changed, and the source file or recorded run that confirms the new value.]
 - Defaults were read from [source files, for example sglang_omni/models/<model>/stages.py]. The new [response example] follows [adapter or type file].
-- Overlapping open PRs: #[number] edits [section]; its paragraph is kept byte-identical and `git merge-tree` against its head is clean.
+- Overlapping open PRs: #[number] edits [section]; its paragraph is kept byte-identical and `git merge-tree --write-tree HEAD <its-head>` is clean at both final heads.
 
 ## Related Issues
 
