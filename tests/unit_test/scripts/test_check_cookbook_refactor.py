@@ -309,7 +309,7 @@ def test_compare_rows_notes_a_punctuation_only_description_change() -> None:
     checker.compare_rows(base, [head], report)
     assert report.failures == [] and report.warnings == []
     assert report.notes == [
-        "table row `top_k`: only punctuation or spacing changed in description"
+        "table row `top_k`: only punctuation, spacing or markup changed in description"
     ]
 
 
@@ -365,6 +365,66 @@ def test_compare_rows_keys_rows_by_the_parameter_column_wherever_it_sits() -> No
     assert len(report.failures) == 1
     assert "`top_k` (default: `30` -> `20`)" in report.failures[0]
     assert report.warnings == [] and report.notes == []
+
+
+def test_compare_rows_compares_a_renamed_value_column_under_its_new_title() -> None:
+    base = checker.parse_page("p.md", TYPED_TABLE)
+    renamed = TYPED_TABLE.replace("| Default |", "| Value |")
+    report = checker.Report()
+    checker.compare_rows(base, [checker.parse_page("p.md", renamed)], report)
+    assert report.failures == [] and report.notes == []
+    assert report.warnings == [
+        "table column Default renamed to Value in the table headed Parameter | Type"
+        " | Default | Description (2 matched row(s)); its values were compared under"
+        " the new title; confirm the new title means the same"
+    ]
+    report = checker.Report()
+    changed = checker.parse_page("p.md", renamed.replace("`30`", "`20`"))
+    checker.compare_rows(base, [changed], report)
+    assert len(report.failures) == 1
+    assert "`top_k` (default (now value): `30` -> `20`)" in report.failures[0]
+    # Markup and a trailing colon in a title are formatting, not a rename.
+    report = checker.Report()
+    retitled = TYPED_TABLE.replace("| Default |", "| **Default value:** |")
+    checker.compare_rows(base, [checker.parse_page("p.md", retitled)], report)
+    assert report.failures == [] and report.warnings == [] and report.notes == []
+
+
+def test_compare_rows_ignores_markup_in_keys_and_values() -> None:
+    base = checker.parse_page("p.md", TYPED_TABLE)
+    for head_source, failed in (
+        (TYPED_TABLE.replace("`top_k`", "top_k").replace("`30`", "`20`"), True),
+        (TYPED_TABLE.replace("`top_k`", "**`top_k`**").replace("`30`", "`20`"), True),
+        (TYPED_TABLE.replace("`top_k`", "[`top_k`](#top-k)"), False),
+        (TYPED_TABLE.replace("`30`", "30"), False),
+    ):
+        report = checker.Report()
+        checker.compare_rows(base, [checker.parse_page("p.md", head_source)], report)
+        assert report.warnings == [], head_source
+        if failed:
+            assert len(report.failures) == 1, head_source
+            assert "`top_k` (default: `30` -> `20`)" in report.failures[0]
+        else:
+            assert report.failures == [], head_source
+            assert len(report.notes) == 1
+            assert "only punctuation, spacing or markup changed" in report.notes[0]
+
+
+def test_a_grouped_row_with_an_empty_key_cell_is_compared() -> None:
+    table = (
+        "| Audio | Concurrency | req/s |\n|---|---:|---:|\n"
+        "| Fresh | 1 | 8.76 |\n| | 8 | 35.66 |\n"
+        "| Repeated | 1 | 9.10 |\n| | 8 | 40.00 |\n"
+    )
+    base = checker.parse_page("p.md", table)
+    assert [len(rows) for rows in base.rows.values()] == [2, 2]
+    report = checker.Report()
+    checker.compare_rows(base, [checker.parse_page("p.md", table)], report)
+    assert report.failures == [] and report.warnings == [] and report.notes == []
+    head = checker.parse_page("p.md", table.replace("35.66", "36.00"))
+    checker.compare_rows(base, [head], report)
+    assert len(report.failures) == 1
+    assert "Fresh (req/s: 35.66 -> 36.00)" in report.failures[0]
 
 
 def git(repo: Path, *args: str) -> str:

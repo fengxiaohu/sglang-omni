@@ -21,17 +21,21 @@ The script compares the base and head versions of the page and reports:
   exactly once and in the same order; a block that gained, lost or reordered a
   line is a changed block. A block that changed only in blank lines is a note;
 * table rows whose name matches but whose value cells changed (fail), rows
-  whose description changed (warn) or changed only in spacing or a trailing
-  full stop (info), rows that disappeared (warn) and rows that appeared
-  (info). A row is named by its first Parameter, Option, Flag, Argument,
-  Name, Setting, Field, Environment variable or Factory arg column wherever
-  that column sits, and otherwise by its first cell. Cells are
-  compared by column title, so a reordered column still matches and swapped
-  column titles above the same cells are a change. Columns titled
-  Description, Usage, Notes or similar hold descriptions; every other column
-  holds values, such as the name, type or default;
+  whose description changed (warn) or changed only in spacing, markup or a
+  trailing full stop (info), rows that disappeared (warn) and rows that
+  appeared (info). A row is named by its first Parameter, Option, Flag,
+  Argument, Name, Setting, Field, Environment variable or Factory arg column
+  wherever that column sits, and otherwise by its first cell; a row whose name
+  cell is empty belongs to the row above it. Names and value cells are
+  compared without code spans, emphasis or links. Cells are compared by
+  column title, so a reordered column still matches and swapped column titles
+  above the same cells are a change. Columns titled Description, Usage, Notes
+  or similar hold descriptions; every other column holds values, such as the
+  name, type or default;
 * table columns that a matched row lost (warn, once per table, with the values
-  that column held) or gained (info);
+  that column held) or gained (info). A value column whose title changed in
+  the same position is renamed (warn, once per table), and its cells are
+  compared under the new title;
 * heading slugs and explicit id anchors that the head no longer defines
   (warn), and among those the ones another document or the page itself still
   links to (fail);
@@ -107,9 +111,17 @@ KEY_COLUMNS = {
 
 
 def title_name(title: str) -> str:
-    """Normalize a header title: no markup, lower case, aliases resolved."""
-    name = " ".join(re.sub(r"[`*]", "", title).lower().split())
+    """Normalize a header title: no markup or trailing colon, lower case, aliases resolved."""
+    name = " ".join(re.sub(r"[`*]", "", title).lower().split()).rstrip(":").rstrip()
     return COLUMN_ALIASES.get(name, name)
+
+
+def plain(text: str) -> str:
+    """Drop markup that renders the same value: links, emphasis, code spans and spacing."""
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text.strip())
+    while wrapped := re.fullmatch(r"(\*\*|__|\*|_)(.+)\1", text):
+        text = wrapped.group(2)
+    return " ".join(text.replace("`", "").split())
 
 
 def key_index(header: tuple[str, ...]) -> int:
@@ -157,18 +169,24 @@ def parse_page(path: str, source: str) -> Page:
     header: tuple[str, ...] = ()
     pending: list[str] | None = None
     in_table = False
+    last_key = ""
 
     def add_row(cells: list[str], row_header: tuple[str, ...]) -> None:
+        nonlocal last_key
         index = key_index(row_header)
-        if index < len(cells) and cells[index]:
-            page.rows.setdefault(cells[index], []).append(Row(row_header, tuple(cells)))
+        # A row with an empty key cell continues the group of the row above it.
+        key = (cells[index] if index < len(cells) else "") or last_key
+        key = key or " | ".join(cells).strip(" |")
+        if key:
+            page.rows.setdefault(key, []).append(Row(row_header, tuple(cells)))
+            last_key = key
 
     for number, line in enumerate(source.replace("\r\n", "\n").split("\n"), start=1):
         match = FENCE_RE.match(line)
         if fence is None and not TABLE_ROW_RE.match(line):
             if pending is not None:
                 add_row(pending, ())
-            header, pending, in_table = (), None, False
+            header, pending, in_table, last_key = (), None, False, ""
         if fence is None:
             if match:
                 fence, info, body = match.group(1), match.group(2).strip(), []
@@ -478,28 +496,47 @@ def is_prose(name: str) -> bool:
 
 
 def same_wording(old: str, new: str) -> bool:
-    """Treat whitespace and a trailing full stop, colon or semicolon as layout."""
+    """Treat markup, whitespace and a trailing full stop, colon or semicolon as layout."""
 
     def normalize(text: str) -> str:
-        return " ".join(text.split()).rstrip(".;:").rstrip()
+        return plain(text).rstrip(".;:").rstrip()
 
     return normalize(old) == normalize(new)
 
 
+def renamed_columns(row: Row, other: Row) -> dict[str, str]:
+    """Pair value columns that only one row has and that sit at the same position."""
+    before, after = column_names(row), column_names(other)
+    return {
+        old: new
+        for old, new in zip(before, after)
+        if old not in after
+        and new not in before
+        and not is_prose(old)
+        and not is_prose(new)
+    }
+
+
 def cell_changes(row: Row, other: Row) -> tuple[list[str], list[str], list[str]]:
-    """Return the changed value, description and punctuation-only cells of two rows."""
+    """Return the changed value, description and layout-only cells of two rows."""
     before, after = columns(row), columns(other)
+    renamed = renamed_columns(row, other)
     values: list[str] = []
     prose: list[str] = []
     layout: list[str] = []
     for name, old in before.items():
-        if name not in after or after[name] == old:
+        target = renamed.get(name, name)
+        if target not in after or after[target] == old:
             continue
-        change = f"{name}: {old} -> {after[name]}"
+        label = name if target == name else f"{name} (now {target})"
+        change = f"{label}: {old} -> {after[target]}"
         if not is_prose(name):
-            values.append(change)
-        elif same_wording(old, after[name]):
-            layout.append(name)
+            if plain(old) == plain(after[target]):
+                layout.append(label)
+            else:
+                values.append(change)
+        elif same_wording(old, after[target]):
+            layout.append(label)
         else:
             prose.append(change)
     return values, prose, layout
@@ -513,9 +550,16 @@ def column_titles(row: Row) -> dict[str, str]:
 def report_columns(
     dropped: dict[tuple[tuple[str, ...], str], list[str]],
     added: dict[tuple[tuple[str, ...], str], int],
+    renamed: dict[tuple[tuple[str, ...], str, str], int],
     report: Report,
 ) -> None:
-    """Report each dropped or added column once per table instead of per row."""
+    """Report each dropped, renamed or added column once per table instead of per row."""
+    for (header, old, new), count in renamed.items():
+        report.warn(
+            f"table column {old} renamed to {new} in the table headed "
+            f"{' | '.join(header)} ({count} matched row(s)); its values were compared "
+            "under the new title; confirm the new title means the same"
+        )
     for (header, title), cells in dropped.items():
         values = list(dict.fromkeys(cell for cell in cells if cell))
         shown = ", ".join(values[:6]) + (", ..." if len(values) > 6 else "")
@@ -534,12 +578,18 @@ def report_columns(
 def compare_rows(base: Page, head_pages: list[Page], report: Report) -> None:
     dropped: dict[tuple[tuple[str, ...], str], list[str]] = {}
     added: dict[tuple[tuple[str, ...], str], int] = {}
+    renamed: dict[tuple[tuple[str, ...], str, str], int] = {}
+    # Keys are matched without markup, so a key that only gains or loses
+    # backticks or emphasis still compares its row.
     head_rows: dict[str, list[Row]] = {}
     for page in head_pages:
         for key, rows in page.rows.items():
-            head_rows.setdefault(key, []).extend(rows)
+            head_rows.setdefault(plain(key), []).extend(rows)
+    base_rows: dict[str, tuple[str, list[Row]]] = {}
     for key, rows in base.rows.items():
-        kept = head_rows.get(key, [])
+        base_rows.setdefault(plain(key), (key, []))[1].extend(rows)
+    for group, (key, rows) in base_rows.items():
+        kept = head_rows.get(group, [])
         unmatched: list[Row] = []
         # Match unchanged rows first, by column title and value rather than by
         # row text, so swapped headers above the same cells count as a change.
@@ -560,11 +610,16 @@ def compare_rows(base: Page, head_pages: list[Page], report: Report) -> None:
             )
             kept.remove(other)
             before, after = columns(row), columns(other)
-            for name, title in column_titles(row).items():
-                if name not in after:
+            pairs = renamed_columns(row, other)
+            old_titles, new_titles = column_titles(row), column_titles(other)
+            for old, new in pairs.items():
+                key_renamed = (row.header, old_titles[old], new_titles[new])
+                renamed[key_renamed] = renamed.get(key_renamed, 0) + 1
+            for name, title in old_titles.items():
+                if name not in after and name not in pairs:
                     dropped.setdefault((row.header, title), []).append(before[name])
-            for name, title in column_titles(other).items():
-                if name not in before:
+            for name, title in new_titles.items():
+                if name not in before and name not in pairs.values():
                     key_added = (other.header, title)
                     added[key_added] = added.get(key_added, 0) + 1
             values, prose, layout = cell_changes(row, other)
@@ -582,10 +637,10 @@ def compare_rows(base: Page, head_pages: list[Page], report: Report) -> None:
                 report.warn(f"table row description changed for {key}:{rows_diff}")
             elif layout:
                 report.note(
-                    f"table row {key}: only punctuation or spacing changed in "
+                    f"table row {key}: only punctuation, spacing or markup changed in "
                     f"{', '.join(layout)}"
                 )
-    report_columns(dropped, added, report)
+    report_columns(dropped, added, renamed, report)
     # Every head row still listed was not matched to a base row.
     for rows in head_rows.values():
         for row in rows:
