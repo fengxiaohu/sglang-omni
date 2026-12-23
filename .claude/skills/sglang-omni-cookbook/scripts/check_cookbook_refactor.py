@@ -15,7 +15,11 @@ blocks and rows found there count as kept rather than removed:
 
 The script compares the base and head versions of the page and reports:
 
-* fenced code blocks that changed (fail), were removed (warn) or were added (info);
+* fenced code blocks that changed (fail), were removed (warn) or were added
+  (info). A block split into several blocks, or several blocks merged into
+  one, is a warning only when the new blocks hold every line of the old ones
+  exactly once and in the same order; a block that gained, lost or reordered a
+  line is a changed block. A block that changed only in blank lines is a note;
 * table rows whose first cell matches but whose value cells changed (fail),
   rows whose description changed (warn) or changed only in spacing or a
   trailing full stop (info), rows that disappeared (warn) and rows that
@@ -299,30 +303,86 @@ def first_line(text: str) -> str:
     return "<empty>"
 
 
+def command_lines(body: str) -> list[str]:
+    return [line for line in body.split("\n") if line.strip()]
+
+
+def tiling(target: list[str], pieces: list[list[str]]) -> list[int] | None:
+    """Return the indexes of two or more pieces, in order, that join into target.
+
+    The pieces must hold every line of the target exactly once and in its
+    original order, so a split or merge that also adds, drops, repeats or
+    reorders a line is not accepted.
+    """
+
+    def search(start: int, position: int, chosen: list[int]) -> list[int] | None:
+        if position == len(target):
+            return chosen if len(chosen) >= 2 else None
+        for index in range(start, len(pieces)):
+            lines = pieces[index]
+            if lines and target[position : position + len(lines)] == lines:
+                found = search(index + 1, position + len(lines), [*chosen, index])
+                if found is not None:
+                    return found
+        return None
+
+    return search(0, 0, []) if target else None
+
+
 def compare_fences(base: Page, head_pages: list[Page], report: Report) -> None:
-    head_bodies = [body for page in head_pages for _, body in page.fences]
+    added = [fence for page in head_pages for fence in page.fences]
     removed: list[tuple[str, str]] = []
     for info, body in base.fences:
-        if body in head_bodies:
-            head_bodies.remove(body)
-        else:
+        same = next((i for i, (_, other) in enumerate(added) if other == body), None)
+        if same is None:
             removed.append((info, body))
-    added = list(head_bodies)
-    added_lines = {line for body in added for line in body.split("\n") if line.strip()}
-    for info, body in removed:
-        lines = [line for line in body.split("\n") if line.strip()]
-        if lines and all(line in added_lines for line in lines):
-            report.warn(
-                f"fenced block split or merged, every line kept ({info or 'no language'}): {first_line(body)}"
+        else:
+            del added[same]
+    for item in list(removed):
+        lines = command_lines(item[1])
+        same = next(
+            (i for i, (_, other) in enumerate(added) if command_lines(other) == lines),
+            None,
+        )
+        if same is not None:
+            removed.remove(item)
+            del added[same]
+            report.note(
+                f"fenced block changed only in blank lines ({item[0] or 'no language'}): {first_line(item[1])}"
             )
-            continue
+    for item in list(removed):
+        parts = tiling(command_lines(item[1]), [command_lines(b) for _, b in added])
+        if parts:
+            removed.remove(item)
+            for index in reversed(parts):
+                del added[index]
+            report.warn(
+                f"fenced block split into {len(parts)} blocks, every line kept in order "
+                f"({item[0] or 'no language'}): {first_line(item[1])}"
+            )
+    index = 0
+    while index < len(added):
+        info, body = added[index]
+        parts = tiling(command_lines(body), [command_lines(b) for _, b in removed])
+        if parts:
+            for part in reversed(parts):
+                del removed[part]
+            del added[index]
+            report.warn(
+                f"{len(parts)} fenced blocks merged into one, every line kept in order "
+                f"({info or 'no language'}): {first_line(body)}"
+            )
+        else:
+            index += 1
+    for info, body in removed:
         best, ratio = None, 0.0
         for candidate in added:
-            score = difflib.SequenceMatcher(None, body, candidate).ratio()
+            score = difflib.SequenceMatcher(None, body, candidate[1]).ratio()
             if score > ratio:
                 best, ratio = candidate, score
         if best is not None and ratio >= CHANGED_RATIO:
             added.remove(best)
+            best = best[1]
             diff = difflib.unified_diff(
                 body.split("\n"), best.split("\n"), "base", "head", lineterm="", n=0
             )
@@ -336,7 +396,7 @@ def compare_fences(base: Page, head_pages: list[Page], report: Report) -> None:
             report.warn(
                 f"fenced block removed ({info or 'no language'}): {first_line(body)}"
             )
-    for body in added:
+    for _, body in added:
         report.note(f"fenced block added: {first_line(body)}")
 
 

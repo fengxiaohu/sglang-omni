@@ -173,9 +173,63 @@ def test_compare_fences_reports_changed_split_removed_and_added() -> None:
     checker.compare_fences(base, [head], report)
     assert any("changed" in f and "c --x" in f for f in report.failures)
     assert len(report.failures) == 1
-    assert any("split or merged" in w for w in report.warnings)
+    assert any(
+        "split into 2 blocks, every line kept in order" in w for w in report.warnings
+    )
     assert any("removed" in w and "gone" in w for w in report.warnings)
-    assert any("added" in n and "{}" in n for n in report.notes)
+    assert report.notes == ["fenced block added: {}"]
+
+
+LAUNCH = "```bash\nsgl-omni serve \\\n  --model-path demo/asr \\\n  --port 8000\n```\n"
+
+
+def test_compare_fences_fails_on_a_line_inserted_into_one_block() -> None:
+    base = checker.parse_page("p.md", LAUNCH)
+    head = checker.parse_page(
+        "p.md", LAUNCH.replace("  --port", "  --tp-size 2 \\\n  --port")
+    )
+    report = checker.Report()
+    checker.compare_fences(base, [head], report)
+    assert len(report.failures) == 1
+    assert "fenced block changed (bash)" in report.failures[0]
+    assert "+  --tp-size 2 \\" in report.failures[0]
+    assert report.warnings == [] and report.notes == []
+
+
+def test_compare_fences_accepts_a_merge_that_keeps_every_line_in_order() -> None:
+    base = checker.parse_page("p.md", "```bash\nhf download x\n```\n\n" + LAUNCH)
+    head = checker.parse_page(
+        "p.md", LAUNCH.replace("sgl-omni serve", "hf download x\n\nsgl-omni serve")
+    )
+    report = checker.Report()
+    checker.compare_fences(base, [head], report)
+    assert report.failures == [] and report.notes == []
+    assert report.warnings == [
+        "2 fenced blocks merged into one, every line kept in order (bash): hf download x"
+    ]
+
+
+def test_compare_fences_rejects_a_split_that_reorders_or_drops_lines() -> None:
+    base = checker.parse_page("p.md", "```bash\na\nb\nb\n```\n")
+    # Reordered pieces, and pieces that keep each distinct line but drop a copy.
+    for head_source in (
+        "```bash\nb\nb\n```\n\n```bash\na\n```\n",
+        "```bash\na\n```\n\n```bash\nb\n```\n",
+    ):
+        report = checker.Report()
+        checker.compare_fences(base, [checker.parse_page("p.md", head_source)], report)
+        assert not any("split" in w for w in report.warnings), head_source
+
+
+def test_compare_fences_notes_a_change_in_blank_lines_only() -> None:
+    base = checker.parse_page("p.md", "```bash\nhf download x\n\nsgl-omni serve\n```\n")
+    head = checker.parse_page("p.md", "```bash\nhf download x\nsgl-omni serve\n```\n")
+    report = checker.Report()
+    checker.compare_fences(base, [head], report)
+    assert report.failures == [] and report.warnings == []
+    assert report.notes == [
+        "fenced block changed only in blank lines (bash): hf download x"
+    ]
 
 
 def test_compare_fences_ignores_trailing_blank_lines_and_counts_subpages() -> None:
