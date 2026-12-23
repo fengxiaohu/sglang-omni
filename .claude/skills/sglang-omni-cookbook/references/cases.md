@@ -14,7 +14,7 @@ The first merged D8/D11 refactor of a non-Qwen page, and the model for a TTS pag
 
 Three open PRs edited the same page while the refactor was in review. Each paragraph they touched stayed byte-identical and the merge was checked against their heads, so all of them still applied after the refactor landed. Run that check before the final push, because a reorder earlier in the page does not show up in a local diff of your own change.
 
-The refactor split one fenced block, `hf download` followed by `sgl-omni serve`, into a download block under Prerequisites and a launch block under Server Configuration. The reviewer accepted the split because every line survived. The checker reports a split as a warning rather than a changed command; state it in the PR description.
+The refactor split one fenced block, `hf download` followed by `sgl-omni serve`, into a download block under Prerequisites and a launch block under Server Configuration. The reviewer accepted the split because every line survived, once and in its original order. The checker reports such a split as a warning rather than a changed command; state it in the PR description. A split that also adds, drops or reorders a line is a changed command.
 
 ## Qwen3-ASR
 
