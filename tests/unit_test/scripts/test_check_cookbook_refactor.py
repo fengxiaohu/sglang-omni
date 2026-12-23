@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -517,3 +518,79 @@ def test_every_head_page_gets_link_and_duplicate_anchor_checks(repo: Path) -> No
         "anchor #notes is defined more than once in docs/cookbook/fresh.md",
         "docs/cookbook/fresh.md line 6: link #nowhere has no target on the page",
     ]
+
+
+def test_another_spelling_of_the_page_path_is_still_compared(repo: Path) -> None:
+    changed = BASE_PAGE.replace("--port 8000", "--port 8001")
+    (repo / "docs" / "cookbook" / "demo.md").write_text(changed, encoding="utf-8")
+    for spelling in ("./docs/cookbook/demo.md", "docs\\cookbook\\demo.md"):
+        report = checker.run(repo, "base", checker.WORKTREE, spelling, [], "docs")
+        assert len(report.failures) == 1, spelling
+        assert "fenced block changed (bash)" in report.failures[0]
+    report = checker.run(
+        repo, "base", checker.WORKTREE, "docs/cookbook/Demo.md", [], "docs"
+    )
+    assert report.failures == ["docs/cookbook/Demo.md does not exist at WORKTREE"]
+
+
+def test_an_existing_subpage_does_not_hide_a_changed_command_or_row(
+    repo: Path,
+) -> None:
+    subpage = repo / "docs" / "cookbook" / "demo" / "ref.md"
+    subpage.parent.mkdir()
+    subpage.write_text(
+        "# Ref\n\n```bash\nserve --port 8000\n```\n\n"
+        "| Parameter | Default |\n|---|---|\n| `top_k` | `30` |\n",
+        encoding="utf-8",
+    )
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "subpage")
+    subpage.write_text(
+        "# Ref\n\n```bash\nserve --port 9000\n```\n\n"
+        "| Parameter | Default |\n|---|---|\n| `top_k` | `20` |\n",
+        encoding="utf-8",
+    )
+    sub = "docs/cookbook/demo/ref.md"
+    report = checker.run(
+        repo, "HEAD", checker.WORKTREE, "docs/cookbook/demo.md", [sub], "docs"
+    )
+    assert len(report.failures) == 2
+    assert "fenced block changed (bash): serve --port 8000" in report.failures[0]
+    assert "`top_k` (default: `30` -> `20`)" in report.failures[1]
+    assert report.warnings == [] and report.notes == []
+
+
+def test_compare_rows_keys_rows_by_a_name_column() -> None:
+    base = checker.parse_page(
+        "p.md", "| Name | Type | Default |\n|---|---|---|\n| top_k | int | 30 |\n"
+    )
+    head = checker.parse_page(
+        "p.md", "| Type | Default | Name |\n|---|---|---|\n| int | 20 | top_k |\n"
+    )
+    report = checker.Report()
+    checker.compare_rows(base, [head], report)
+    assert len(report.failures) == 1 and "default: 30 -> 20" in report.failures[0]
+
+
+def test_tiling_stays_fast_on_many_identical_blocks() -> None:
+    target = ["echo ok"] * 18 + ["done"]
+    pieces = [["echo ok"]] * 26
+    started = time.perf_counter()
+    assert checker.tiling(target, pieces) is None
+    # Without memoization this search visits millions of states.
+    assert time.perf_counter() - started < 2
+    assert checker.tiling(["a", "b"], [["a"], ["b"]]) == [0, 1]
+
+
+def test_a_file_that_is_not_utf8_does_not_crash(repo: Path) -> None:
+    subpage = repo / "docs" / "cookbook" / "latin1.md"
+    subpage.write_bytes("# Caf\xe9\n".encode("latin-1"))
+    report = checker.run(
+        repo,
+        "base",
+        checker.WORKTREE,
+        "docs/cookbook/demo.md",
+        ["docs/cookbook/latin1.md"],
+        "docs",
+    )
+    assert report.failures == []

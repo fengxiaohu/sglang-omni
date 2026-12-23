@@ -23,8 +23,9 @@ The script compares the base and head versions of the page and reports:
 * table rows whose name matches but whose value cells changed (fail), rows
   whose description changed (warn) or changed only in spacing or a trailing
   full stop (info), rows that disappeared (warn) and rows that appeared
-  (info). A row is named by its Parameter, Option, Flag or Argument column
-  wherever that column sits, and otherwise by its first cell. Cells are
+  (info). A row is named by its first Parameter, Option, Flag, Argument,
+  Name, Setting, Field, Environment variable or Factory arg column wherever
+  that column sits, and otherwise by its first cell. Cells are
   compared by column title, so a reordered column still matches and swapped
   column titles above the same cells are a change. Columns titled
   Description, Usage, Notes or similar hold descriptions; every other column
@@ -34,6 +35,9 @@ The script compares the base and head versions of the page and reports:
 * heading slugs and explicit id anchors that the head no longer defines
   (warn), and among those the ones another document or the page itself still
   links to (fail);
+* blocks and rows of a named subpage that existed at the base are compared
+  together with those of the page, so moving material between them is not a
+  change and changing it on either page is;
 * on the page and on every named subpage, new or not, anchors defined twice
   and relative links whose file or fragment does not resolve (fail). Each of
   these messages names the page.
@@ -51,6 +55,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import os
 import posixpath
 import re
 import subprocess
@@ -88,7 +93,17 @@ PROSE_COLUMNS = {
 COLUMN_ALIASES = {"default value": "default", "parameter name": "parameter"}
 # Header titles of a column that names the row. When a table has one, rows are
 # matched by its cell wherever the column sits; otherwise by the first cell.
-KEY_COLUMNS = {"argument", "flag", "option", "parameter"}
+KEY_COLUMNS = {
+    "argument",
+    "environment variable",
+    "factory arg",
+    "field",
+    "flag",
+    "name",
+    "option",
+    "parameter",
+    "setting",
+}
 
 
 def title_name(title: str) -> str:
@@ -146,9 +161,7 @@ def parse_page(path: str, source: str) -> Page:
     def add_row(cells: list[str], row_header: tuple[str, ...]) -> None:
         index = key_index(row_header)
         if index < len(cells) and cells[index]:
-            page.rows.setdefault(cells[index], []).append(
-                Row(row_header, tuple(cells))
-            )
+            page.rows.setdefault(cells[index], []).append(Row(row_header, tuple(cells)))
 
     for number, line in enumerate(source.replace("\r\n", "\n").split("\n"), start=1):
         match = FENCE_RE.match(line)
@@ -260,8 +273,10 @@ class Tree:
 
     def read(self, path: str) -> str | None:
         if self.revision == WORKTREE:
-            file = self.repo / path
-            return file.read_text(encoding="utf-8") if file.is_file() else None
+            file = self.worktree_path(path)
+            if file is None or not file.is_file():
+                return None
+            return file.read_bytes().decode("utf-8", errors="replace")
         entry = self.entry(path)
         if entry is None or entry[0] != "blob":
             return None
@@ -271,8 +286,20 @@ class Tree:
 
     def exists(self, path: str) -> bool:
         if self.revision == WORKTREE:
-            return (self.repo / path).exists()
+            return self.worktree_path(path) is not None
         return self.entry(path) is not None
+
+    def worktree_path(self, path: str) -> Path | None:
+        """Return the file only if every part of path matches its spelling on disk.
+
+        A case-insensitive file system would otherwise accept a path git does not have.
+        """
+        current = self.repo
+        for part in path.split("/"):
+            if not current.is_dir() or part not in os.listdir(current):
+                return None
+            current = current / part
+        return current
 
     def documents(self, root: str) -> list[str]:
         if self.revision == WORKTREE:
@@ -331,15 +358,23 @@ def tiling(target: list[str], pieces: list[list[str]]) -> list[int] | None:
     Every target line must appear exactly once and in its original order.
     """
 
+    failed: set[tuple[int, int]] = set()
+
     def search(start: int, position: int, chosen: list[int]) -> list[int] | None:
         if position == len(target):
             return chosen if len(chosen) >= 2 else None
+        if (start, position) in failed:
+            return None
         for index in range(start, len(pieces)):
             lines = pieces[index]
             if lines and target[position : position + len(lines)] == lines:
                 found = search(index + 1, position + len(lines), [*chosen, index])
                 if found is not None:
                     return found
+        # Past the first piece every completion has two pieces, so a failure
+        # from this state holds for every path that reaches it.
+        if position:
+            failed.add((start, position))
         return None
 
     return search(0, 0, []) if target else None
@@ -520,7 +555,9 @@ def compare_rows(base: Page, head_pages: list[Page], report: Report) -> None:
             if not kept:
                 report.warn(f"table row removed: {row.text}")
                 continue
-            other = min(kept, key=lambda candidate: len(cell_changes(row, candidate)[0]))
+            other = min(
+                kept, key=lambda candidate: len(cell_changes(row, candidate)[0])
+            )
             kept.remove(other)
             before, after = columns(row), columns(other)
             for name, title in column_titles(row).items():
@@ -650,6 +687,11 @@ def check_links(page: Page, tree: Tree, report: Report) -> None:
             report.fail(f"{where}: {target} has no anchor #{fragment}")
 
 
+def repo_path(path: str) -> str:
+    """Spell a repository path the way git lists it: forward slashes, no dot parts."""
+    return posixpath.normpath(path.replace("\\", "/"))
+
+
 def run(
     repo: Path,
     base_rev: str,
@@ -659,6 +701,8 @@ def run(
     docs_root: str,
 ) -> Report:
     report = Report()
+    page_path = repo_path(page_path)
+    extra = [repo_path(path) for path in extra]
     base_tree, head_tree = Tree(repo, base_rev), Tree(repo, head_rev)
     base_source = base_tree.read(page_path)
     head_source = head_tree.read(page_path)
@@ -680,8 +724,20 @@ def run(
         )
     else:
         base = parse_page(page_path, base_source)
-        compare_fences(base, head_pages, report)
-        compare_rows(base, head_pages, report)
+        # A named subpage that already existed contributes its base blocks and
+        # rows, so a changed copy on either page is compared, not added.
+        pooled = Page(
+            page_path, list(base.fences), {k: list(v) for k, v in base.rows.items()}
+        )
+        for path in extra:
+            source = base_tree.read(path)
+            if source is not None:
+                old = parse_page(path, source)
+                pooled.fences.extend(old.fences)
+                for key, rows in old.rows.items():
+                    pooled.rows.setdefault(key, []).extend(rows)
+        compare_fences(pooled, head_pages, report)
+        compare_rows(pooled, head_pages, report)
         check_anchors(base, head, head_tree, docs_root, report)
     # Every head page is published, whether or not it existed at the base.
     for page in head_pages:
