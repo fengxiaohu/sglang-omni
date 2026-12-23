@@ -18,8 +18,10 @@ The script compares the base and head versions of the page and reports:
 * fenced code blocks that changed (fail), were removed (warn) or were added
   (info). A block split into several blocks, or several blocks merged into
   one, is a warning only when the new blocks hold every line of the old ones
-  exactly once and in the same order; a block that gained, lost or reordered a
-  line is a changed block. A block that changed only in blank lines is a note;
+  exactly once and in the same order on each page; a block that gained, lost
+  or reordered a line is a changed block. A removed block whose place on the
+  page holds a new block of the same language was replaced (fail), however
+  little of it is left. A block that changed only in blank lines is a note;
 * table rows whose name matches but whose value cells changed (fail), rows
   whose description changed (warn) or changed only in spacing, markup or a
   trailing full stop (info), rows that disappeared (warn) and rows that
@@ -370,103 +372,195 @@ def command_lines(body: str) -> list[str]:
     return [line for line in body.split("\n") if line.strip()]
 
 
-def tiling(target: list[str], pieces: list[list[str]]) -> list[int] | None:
-    """Return indexes of two or more pieces, in order, that join into target.
+def tiling(
+    target: list[str], pieces: list[list[str]], pages: list[str] | None = None
+) -> list[int] | None:
+    """Return indexes of two or more pieces that join into target.
 
-    Every target line must appear exactly once and in its original order.
+    Every target line must appear exactly once and in its original order. Pieces
+    on the same page keep their order on it; pieces on different pages may come in any order.
     """
+    names = list(dict.fromkeys(pages or [""] * len(pieces)))
+    group = [names.index(page) for page in pages] if pages else [0] * len(pieces)
+    failed: set[tuple[int, tuple[int, ...]]] = set()
 
-    failed: set[tuple[int, int]] = set()
-
-    def search(start: int, position: int, chosen: list[int]) -> list[int] | None:
+    def search(
+        position: int, last: tuple[int, ...], chosen: list[int]
+    ) -> list[int] | None:
         if position == len(target):
             return chosen if len(chosen) >= 2 else None
-        if (start, position) in failed:
+        if (position, last) in failed:
             return None
-        for index in range(start, len(pieces)):
-            lines = pieces[index]
-            if lines and target[position : position + len(lines)] == lines:
-                found = search(index + 1, position + len(lines), [*chosen, index])
+        for index, lines in enumerate(pieces):
+            page = group[index]
+            if index <= last[page] or not lines:
+                continue
+            if target[position : position + len(lines)] == lines:
+                after = last[:page] + (index,) + last[page + 1 :]
+                found = search(position + len(lines), after, [*chosen, index])
                 if found is not None:
                     return found
         # Past the first piece every completion has two pieces, so a failure
         # from this state holds for every path that reaches it.
         if position:
-            failed.add((start, position))
+            failed.add((position, last))
         return None
 
-    return search(0, 0, []) if target else None
+    return search(0, (-1,) * len(names), []) if target else None
 
 
-def compare_fences(base: Page, head_pages: list[Page], report: Report) -> None:
-    added = [fence for page in head_pages for fence in page.fences]
-    removed: list[tuple[str, str]] = []
-    for info, body in base.fences:
-        same = next((i for i, (_, other) in enumerate(added) if other == body), None)
+@dataclass(frozen=True)
+class Block:
+    """A fenced block, the page it is on and its place among that page's blocks."""
+
+    info: str
+    body: str
+    path: str
+    position: int
+
+    @property
+    def lines(self) -> list[str]:
+        return command_lines(self.body)
+
+    @property
+    def label(self) -> str:
+        return f"({self.info or 'no language'}): {first_line(self.body)}"
+
+
+def page_blocks(pages: list[Page]) -> list[Block]:
+    return [
+        Block(info, body, page.path, position)
+        for page in pages
+        for position, (info, body) in enumerate(page.fences)
+    ]
+
+
+def block_diff(old: str, new: str) -> str:
+    diff = difflib.unified_diff(
+        old.split("\n"), new.split("\n"), "base", "head", lineterm="", n=0
+    )
+    return "\n      ".join(line for line in diff if not line.startswith(("---", "+++")))
+
+
+def joined(pieces: list[Block]) -> str:
+    """Describe how pieces were joined: in order, or in order on each page they span."""
+    paths = list(dict.fromkeys(piece.path for piece in pieces))
+    if len(paths) < 2:
+        return "every line kept in order"
+    return f"across {', '.join(paths)}, every line kept in order on each page"
+
+
+def replaced_in_place(
+    base_pages: list[Page],
+    head_pages: list[Page],
+    removed: list[Block],
+    added: list[Block],
+) -> list[tuple[Block, Block]]:
+    """Pair removed and added blocks of one language between the same kept blocks of a page."""
+    pairs: list[tuple[Block, Block]] = []
+    heads = {page.path: page for page in head_pages}
+    for page in base_pages:
+        head = heads.get(page.path)
+        if head is None:
+            continue
+        matcher = difflib.SequenceMatcher(
+            None,
+            [tuple(command_lines(body)) for _, body in page.fences],
+            [tuple(command_lines(body)) for _, body in head.fences],
+            autojunk=False,
+        )
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag != "replace":
+                continue
+            new = [b for b in added if b.path == head.path and j1 <= b.position < j2]
+            for block in removed:
+                if block.path != page.path or not i1 <= block.position < i2:
+                    continue
+                same_info = [b for b in new if b.info == block.info]
+                if same_info:
+                    other = max(
+                        same_info,
+                        key=lambda b: difflib.SequenceMatcher(
+                            None, block.body, b.body
+                        ).ratio(),
+                    )
+                    new.remove(other)
+                    pairs.append((block, other))
+    return pairs
+
+
+def compare_fences(
+    base: Page,
+    head_pages: list[Page],
+    report: Report,
+    base_subpages: list[Page] | None = None,
+) -> None:
+    base_pages = [base, *(base_subpages or [])]
+    added = page_blocks(head_pages)
+    removed: list[Block] = []
+    for block in page_blocks(base_pages):
+        same = next((i for i, b in enumerate(added) if b.body == block.body), None)
         if same is None:
-            removed.append((info, body))
+            removed.append(block)
         else:
             del added[same]
-    for item in list(removed):
-        lines = command_lines(item[1])
-        same = next(
-            (i for i, (_, other) in enumerate(added) if command_lines(other) == lines),
-            None,
-        )
+    for block in list(removed):
+        same = next((i for i, b in enumerate(added) if b.lines == block.lines), None)
         if same is not None:
-            removed.remove(item)
+            removed.remove(block)
             del added[same]
-            report.note(
-                f"fenced block changed only in blank lines ({item[0] or 'no language'}): {first_line(item[1])}"
-            )
-    for item in list(removed):
-        parts = tiling(command_lines(item[1]), [command_lines(b) for _, b in added])
+            report.note(f"fenced block changed only in blank lines {block.label}")
+    for block in list(removed):
+        parts = tiling(block.lines, [b.lines for b in added], [b.path for b in added])
         if parts:
-            removed.remove(item)
-            for index in reversed(parts):
-                del added[index]
+            pieces = [added[i] for i in parts]
+            removed.remove(block)
+            for i in sorted(parts, reverse=True):
+                del added[i]
             report.warn(
-                f"fenced block split into {len(parts)} blocks, every line kept in order "
-                f"({item[0] or 'no language'}): {first_line(item[1])}"
+                f"fenced block split into {len(parts)} blocks, {joined(pieces)} {block.label}"
             )
     index = 0
     while index < len(added):
-        info, body = added[index]
-        parts = tiling(command_lines(body), [command_lines(b) for _, b in removed])
+        block = added[index]
+        parts = tiling(
+            block.lines, [b.lines for b in removed], [b.path for b in removed]
+        )
         if parts:
-            for part in reversed(parts):
-                del removed[part]
+            pieces = [removed[i] for i in parts]
+            for i in sorted(parts, reverse=True):
+                del removed[i]
             del added[index]
             report.warn(
-                f"{len(parts)} fenced blocks merged into one, every line kept in order "
-                f"({info or 'no language'}): {first_line(body)}"
+                f"{len(parts)} fenced blocks merged into one, {joined(pieces)} {block.label}"
             )
         else:
             index += 1
-    for info, body in removed:
+    unpaired: list[Block] = []
+    for block in removed:
         best, ratio = None, 0.0
         for candidate in added:
-            score = difflib.SequenceMatcher(None, body, candidate[1]).ratio()
+            score = difflib.SequenceMatcher(None, block.body, candidate.body).ratio()
             if score > ratio:
                 best, ratio = candidate, score
         if best is not None and ratio >= CHANGED_RATIO:
             added.remove(best)
-            best = best[1]
-            diff = difflib.unified_diff(
-                body.split("\n"), best.split("\n"), "base", "head", lineterm="", n=0
-            )
-            detail = "\n      ".join(
-                line for line in diff if not line.startswith(("---", "+++"))
-            )
             report.fail(
-                f"fenced block changed ({info or 'no language'}): {first_line(body)}\n      {detail}"
+                f"fenced block changed {block.label}\n      {block_diff(block.body, best.body)}"
             )
         else:
-            report.warn(
-                f"fenced block removed ({info or 'no language'}): {first_line(body)}"
-            )
-    for _, body in added:
-        report.note(f"fenced block added: {first_line(body)}")
+            unpaired.append(block)
+    # A block rewritten too far to look similar still sits where the old one did.
+    for block, other in replaced_in_place(base_pages, head_pages, unpaired, added):
+        unpaired.remove(block)
+        added.remove(other)
+        report.fail(
+            f"fenced block replaced in place {block.label}\n      {block_diff(block.body, other.body)}"
+        )
+    for block in unpaired:
+        report.warn(f"fenced block removed {block.label}")
+    for block in added:
+        report.note(f"fenced block added: {first_line(block.body)}")
 
 
 def column_names(row: Row) -> list[str]:
@@ -781,17 +875,16 @@ def run(
         base = parse_page(page_path, base_source)
         # A named subpage that already existed contributes its base blocks and
         # rows, so a changed copy on either page is compared, not added.
-        pooled = Page(
-            page_path, list(base.fences), {k: list(v) for k, v in base.rows.items()}
-        )
-        for path in extra:
-            source = base_tree.read(path)
-            if source is not None:
-                old = parse_page(path, source)
-                pooled.fences.extend(old.fences)
-                for key, rows in old.rows.items():
-                    pooled.rows.setdefault(key, []).extend(rows)
-        compare_fences(pooled, head_pages, report)
+        old_pages = [
+            parse_page(path, source)
+            for path in extra
+            if (source := base_tree.read(path)) is not None
+        ]
+        pooled = Page(page_path, rows={k: list(v) for k, v in base.rows.items()})
+        for old in old_pages:
+            for key, rows in old.rows.items():
+                pooled.rows.setdefault(key, []).extend(rows)
+        compare_fences(base, head_pages, report, old_pages)
         compare_rows(pooled, head_pages, report)
         check_anchors(base, head, head_tree, docs_root, report)
     # Every head page is published, whether or not it existed at the base.

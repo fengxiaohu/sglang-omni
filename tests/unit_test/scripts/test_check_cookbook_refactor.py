@@ -427,6 +427,59 @@ def test_a_grouped_row_with_an_empty_key_cell_is_compared() -> None:
     assert "Fresh (req/s: 35.66 -> 36.00)" in report.failures[0]
 
 
+SPLIT_BASE = "```bash\nhf download x\nsgl-omni serve x\n```\n"
+
+
+def test_compare_fences_accepts_a_split_whose_first_half_moved_to_a_subpage() -> None:
+    base = checker.parse_page("p.md", SPLIT_BASE)
+    page = checker.parse_page("p.md", "```bash\nsgl-omni serve x\n```\n")
+    subpage = checker.parse_page("p/setup.md", "```bash\nhf download x\n```\n")
+    report = checker.Report()
+    checker.compare_fences(base, [page, subpage], report)
+    assert report.failures == [] and report.notes == []
+    assert report.warnings == [
+        "fenced block split into 2 blocks, across p/setup.md, p.md, every line kept"
+        " in order on each page (bash): hf download x"
+    ]
+    # Pieces on one page still have to keep their order there.
+    base = checker.parse_page("p.md", "```bash\na\nb\nc\n```\n")
+    page = checker.parse_page("p.md", "```bash\nb\n```\n")
+    subpage = checker.parse_page("p/s.md", "```bash\nc\n```\n\n```bash\na\n```\n")
+    report = checker.Report()
+    checker.compare_fences(base, [page, subpage], report)
+    assert not any("split" in warning for warning in report.warnings)
+    assert len(report.failures) == 1
+
+
+SHORT_COMMANDS = (
+    "```bash\nsgl-omni serve x\n```\n\nCheck it:\n\n```bash\n{}\n```\n\n"
+    "Then:\n\n```bash\ncurl -s localhost:8000/v1/models\n```\n"
+)
+
+
+def test_compare_fences_fails_on_a_short_command_rewritten_in_place() -> None:
+    base = checker.parse_page(
+        "p.md", SHORT_COMMANDS.format("curl http://localhost:8000/health")
+    )
+    rewritten = SHORT_COMMANDS.format("wget -qO- 127.0.0.1:9000/ready")
+    report = checker.Report()
+    checker.compare_fences(base, [checker.parse_page("p.md", rewritten)], report)
+    assert report.warnings == [] and report.notes == []
+    assert len(report.failures) == 1
+    assert report.failures[0].startswith(
+        "fenced block replaced in place (bash): curl http://localhost:8000/health"
+    )
+    assert "+wget -qO- 127.0.0.1:9000/ready" in report.failures[0]
+    # A block deleted with nothing in its place is still a removal to confirm.
+    deleted = SHORT_COMMANDS.replace("Check it:\n\n```bash\n{}\n```\n\n", "")
+    report = checker.Report()
+    checker.compare_fences(base, [checker.parse_page("p.md", deleted)], report)
+    assert report.failures == []
+    assert report.warnings == [
+        "fenced block removed (bash): curl http://localhost:8000/health"
+    ]
+
+
 def git(repo: Path, *args: str) -> str:
     return subprocess.run(
         ["git", "-C", str(repo), *args],
@@ -620,6 +673,33 @@ def test_an_existing_subpage_does_not_hide_a_changed_command_or_row(
     assert report.warnings == [] and report.notes == []
 
 
+def test_blocks_from_the_page_and_an_existing_subpage_merge_in_any_page_order(
+    repo: Path,
+) -> None:
+    page = repo / "docs" / "cookbook" / "demo.md"
+    subpage = repo / "docs" / "cookbook" / "demo" / "setup.md"
+    subpage.parent.mkdir()
+    headings = "# Demo\n\n## Request Parameters\n\n## Tuning\n\n"
+    page.write_text(headings + "```bash\nsgl-omni serve x\n```\n", encoding="utf-8")
+    subpage.write_text("# Setup\n\n```bash\nhf download x\n```\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "split")
+    page.write_text(
+        headings + "```bash\nhf download x\nsgl-omni serve x\n```\n", encoding="utf-8"
+    )
+    subpage.write_text("# Setup\n", encoding="utf-8")
+    sub = "docs/cookbook/demo/setup.md"
+    report = checker.run(
+        repo, "HEAD", checker.WORKTREE, "docs/cookbook/demo.md", [sub], "docs"
+    )
+    assert report.failures == [] and report.notes == []
+    assert report.warnings == [
+        "2 fenced blocks merged into one, across docs/cookbook/demo/setup.md,"
+        " docs/cookbook/demo.md, every line kept in order on each page (bash):"
+        " hf download x"
+    ]
+
+
 def test_compare_rows_keys_rows_by_a_name_column() -> None:
     base = checker.parse_page(
         "p.md", "| Name | Type | Default |\n|---|---|---|\n| top_k | int | 30 |\n"
@@ -640,6 +720,10 @@ def test_tiling_stays_fast_on_many_identical_blocks() -> None:
     # Without memoization this search visits millions of states.
     assert time.perf_counter() - started < 2
     assert checker.tiling(["a", "b"], [["a"], ["b"]]) == [0, 1]
+    pages = [f"p{index % 3}.md" for index in range(27)]
+    started = time.perf_counter()
+    assert checker.tiling(target, [["echo ok"]] * 27, pages) is None
+    assert time.perf_counter() - started < 2
 
 
 def test_a_file_that_is_not_utf8_does_not_crash(repo: Path) -> None:
