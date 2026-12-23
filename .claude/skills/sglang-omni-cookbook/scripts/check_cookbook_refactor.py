@@ -1,0 +1,941 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Check that a Cookbook refactor kept its commands, tables and anchors.
+
+Run from the repository root with the merge base and the head of the change:
+
+    python .claude/skills/sglang-omni-cookbook/scripts/check_cookbook_refactor.py \
+        origin/main HEAD docs/cookbook/nemotron3_5_asr.md
+
+HEAD may be any revision, or WORKTREE to read the uncommitted files.
+When a refactor moves material into subpages, name them after the page so that
+blocks and rows found there count as kept rather than removed:
+
+    ... origin/main WORKTREE docs/cookbook/fishaudio_drama3.md \
+        docs/cookbook/fishaudio_drama3/tuning.md docs/cookbook/fishaudio_drama3/reference.md
+
+The script compares the base and head versions of the page and reports:
+
+* fenced code blocks that changed (fail), were removed (warn) or were added
+  (info). A block split into several blocks, or several blocks merged into
+  one, is a warning only when the new blocks hold every line of the old ones
+  exactly once and in the same order on each page; a block that gained, lost
+  or reordered a line is a changed block. A removed block whose place on the
+  page holds a new block of the same language was replaced (fail), however
+  little of it is left. A block that changed only in blank lines is a note;
+* table rows whose name matches but whose value cells changed (fail), rows
+  whose description changed (warn) or changed only in spacing, markup or a
+  trailing full stop (info), rows that disappeared (warn) and rows that
+  appeared (info). A row is named by its first Parameter, Option, Flag,
+  Argument, Name, Setting, Field, Environment variable or Factory arg column
+  wherever that column sits, and otherwise by its first cell; a row whose name
+  cell is empty belongs to the row above it. Names and value cells are
+  compared without code spans, emphasis or links. Cells are compared by
+  column title, so a reordered column still matches and swapped column titles
+  above the same cells are a change. Columns titled Description, Usage, Notes
+  or similar hold descriptions; every other column holds values, such as the
+  name, type or default;
+* table columns that a matched row lost (warn, once per table, with the values
+  that column held) or gained (info). A value column whose title changed in
+  the same position is renamed (warn, once per table), and its cells are
+  compared under the new title;
+* heading slugs and explicit id anchors that the head no longer defines
+  (warn), and among those the ones another document or the page itself still
+  links to (fail);
+* blocks and rows of a named subpage that existed at the base are compared
+  together with those of the page, so moving material between them is not a
+  change and changing it on either page is;
+* on the page and on every named subpage, new or not, anchors defined twice
+  and relative links whose file or fragment does not resolve (fail). Each of
+  these messages names the page.
+
+Removed blocks and rows are warnings because a D8 refactor may delete a copy
+that a shared guide already owns. Confirm each one in the PR description.
+The exit status is 1 when any check fails and 0 otherwise. It is 2, with
+nothing compared, when a revision is not a commit in the repository, for
+example a merge base that a shallow clone does not contain, or when git cannot
+read a file. A page that is absent at a valid base is checked as a new page.
+Only the standard library and git are used.
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import os
+import posixpath
+import re
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+WORKTREE = "WORKTREE"
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+HEADING_RE = re.compile(r"^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
+TABLE_ROW_RE = re.compile(r"^\s*\|.*\|\s*$")
+TABLE_SEPARATOR_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
+ID_RE = re.compile(r"""<[a-zA-Z][^>]*\sid=["']([^"']+)["']""")
+MYST_TARGET_RE = re.compile(r"^\(([^)\s]+)\)=\s*$")
+LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
+CHANGED_RATIO = 0.6
+# Header titles of columns that explain a row rather than state a value. A
+# change in one of them is a wording change for a reviewer to confirm; a change
+# in any other column, such as the name, type or default, changes behavior.
+PROSE_COLUMNS = {
+    "behavior",
+    "behaviour",
+    "comment",
+    "comments",
+    "description",
+    "details",
+    "effect",
+    "explanation",
+    "meaning",
+    "notes",
+    "purpose",
+    "remarks",
+    "usage",
+}
+COLUMN_ALIASES = {"default value": "default", "parameter name": "parameter"}
+# Header titles of a column that names the row. When a table has one, rows are
+# matched by its cell wherever the column sits; otherwise by the first cell.
+KEY_COLUMNS = {
+    "argument",
+    "environment variable",
+    "factory arg",
+    "field",
+    "flag",
+    "name",
+    "option",
+    "parameter",
+    "setting",
+}
+
+
+def title_name(title: str) -> str:
+    """Normalize a header title: no markup or trailing colon, lower case, aliases resolved."""
+    name = " ".join(re.sub(r"[`*]", "", title).lower().split()).rstrip(":").rstrip()
+    return COLUMN_ALIASES.get(name, name)
+
+
+def plain(text: str) -> str:
+    """Drop markup that renders the same value: links, emphasis, code spans and spacing."""
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text.strip())
+    while wrapped := re.fullmatch(r"(\*\*|__|\*|_)(.+)\1", text):
+        text = wrapped.group(2)
+    return " ".join(text.replace("`", "").split())
+
+
+def key_index(header: tuple[str, ...]) -> int:
+    return next(
+        (i for i, title in enumerate(header) if title_name(title) in KEY_COLUMNS), 0
+    )
+
+
+def slugify(title: str) -> str:
+    """Reproduce the myst-parser heading anchor for one heading title."""
+    text = re.sub(r"`([^`]*)`", r"\1", title)
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    return re.sub(r"[^\w一-鿿\- ]", "", text.strip().lower().replace(" ", "-"))
+
+
+@dataclass(frozen=True)
+class Row:
+    """One table body row and the header of the table it belongs to."""
+
+    header: tuple[str, ...]
+    cells: tuple[str, ...]
+
+    @property
+    def text(self) -> str:
+        return " | ".join(self.cells)
+
+
+@dataclass
+class Page:
+    path: str
+    fences: list[tuple[str, str]] = field(default_factory=list)
+    rows: dict[str, list[Row]] = field(default_factory=dict)
+    anchors: list[str] = field(default_factory=list)
+    links: list[tuple[int, str]] = field(default_factory=list)
+
+
+def parse_page(path: str, source: str) -> Page:
+    """Collect fenced blocks, table rows, anchors and links outside code fences."""
+    page = Page(path)
+    seen: dict[str, int] = {}
+    fence: str | None = None
+    info = ""
+    body: list[str] = []
+    header: tuple[str, ...] = ()
+    pending: list[str] | None = None
+    in_table = False
+    last_key = ""
+
+    def add_row(cells: list[str], row_header: tuple[str, ...]) -> None:
+        nonlocal last_key
+        index = key_index(row_header)
+        # A row with an empty key cell continues the group of the row above it.
+        key = (cells[index] if index < len(cells) else "") or last_key
+        key = key or " | ".join(cells).strip(" |")
+        if key:
+            page.rows.setdefault(key, []).append(Row(row_header, tuple(cells)))
+            last_key = key
+
+    for number, line in enumerate(source.replace("\r\n", "\n").split("\n"), start=1):
+        match = FENCE_RE.match(line)
+        if fence is None and not TABLE_ROW_RE.match(line):
+            if pending is not None:
+                add_row(pending, ())
+            header, pending, in_table, last_key = (), None, False, ""
+        if fence is None:
+            if match:
+                fence, info, body = match.group(1), match.group(2).strip(), []
+                continue
+            heading = HEADING_RE.match(line)
+            if heading:
+                slug = slugify(heading.group(2))
+                count = seen.get(slug, 0)
+                seen[slug] = count + 1
+                page.anchors.append(slug if count == 0 else f"{slug}-{count}")
+            target = MYST_TARGET_RE.match(line)
+            if target:
+                page.anchors.append(target.group(1))
+            page.anchors.extend(ID_RE.findall(line))
+            if TABLE_ROW_RE.match(line):
+                if TABLE_SEPARATOR_RE.match(line):
+                    if pending is not None:
+                        header, pending = tuple(pending), None
+                else:
+                    cells = [
+                        cell.strip() for cell in line.strip().strip("|").split("|")
+                    ]
+                    if not in_table:
+                        pending, in_table = cells, True
+                    else:
+                        if pending is not None:
+                            add_row(pending, ())
+                            pending = None
+                        add_row(cells, header)
+            for link in LINK_RE.findall(line):
+                page.links.append((number, link))
+        elif (
+            match
+            and match.group(1)[0] == fence[0]
+            and len(match.group(1)) >= len(fence)
+            and not match.group(2).strip()
+        ):
+            page.fences.append((info, "\n".join(body).rstrip("\n")))
+            fence = None
+        else:
+            body.append(line)
+    if fence is not None:
+        page.fences.append((info, "\n".join(body).rstrip("\n")))
+    elif pending is not None:
+        add_row(pending, ())
+    return page
+
+
+class GitError(RuntimeError):
+    """A revision or file could not be read, so no comparison was made."""
+
+
+class Tree:
+    """Read files from a git revision or from the working tree.
+
+    The revision must name a commit. A path it lacks reads as None, and a
+    failed git command raises GitError.
+    """
+
+    def __init__(self, repo: Path, revision: str) -> None:
+        self.repo = repo
+        self.revision = revision
+        self.commit = ""
+        if revision != WORKTREE:
+            self.commit = self.run_git(
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                f"{revision}^{{commit}}",
+                error=(
+                    f"{revision} is not a commit in {repo}; fetch it first "
+                    "(a shallow clone may not contain the merge base)"
+                ),
+            ).strip()
+
+    def run_git(self, *args: str, error: str) -> str:
+        result = subprocess.run(
+            ["git", "-C", str(self.repo), *args], capture_output=True
+        )
+        if result.returncode != 0:
+            detail = result.stderr.decode("utf-8", errors="replace").strip()
+            raise GitError(f"{error}: {detail}" if detail else error)
+        return result.stdout.decode("utf-8", errors="replace")
+
+    def entry(self, path: str) -> tuple[str, str] | None:
+        """Return the object type and id of a path in the commit, if present."""
+        listing = self.run_git(
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            self.commit,
+            "--",
+            path,
+            error=f"cannot list {path} at {self.revision}",
+        )
+        for entry in listing.split("\0"):
+            meta, _, name = entry.partition("\t")
+            if name == path:
+                _, kind, oid = meta.split()
+                return kind, oid
+        return None
+
+    def read(self, path: str) -> str | None:
+        if self.revision == WORKTREE:
+            file = self.worktree_path(path)
+            if file is None or not file.is_file():
+                return None
+            return file.read_bytes().decode("utf-8", errors="replace")
+        entry = self.entry(path)
+        if entry is None or entry[0] != "blob":
+            return None
+        return self.run_git(
+            "cat-file", "blob", entry[1], error=f"cannot read {path} at {self.revision}"
+        )
+
+    def exists(self, path: str) -> bool:
+        if self.revision == WORKTREE:
+            return self.worktree_path(path) is not None
+        return self.entry(path) is not None
+
+    def worktree_path(self, path: str) -> Path | None:
+        """Return the file only if every part of path matches its spelling on disk.
+
+        A case-insensitive file system would otherwise accept a path git does not have.
+        """
+        current = self.repo
+        for part in path.split("/"):
+            if not current.is_dir() or part not in os.listdir(current):
+                return None
+            current = current / part
+        return current
+
+    def documents(self, root: str) -> list[str]:
+        if self.revision == WORKTREE:
+            base = self.repo / root
+            if not base.is_dir():
+                return []
+            return sorted(
+                p.relative_to(self.repo).as_posix()
+                for p in base.rglob("*")
+                if p.suffix in {".md", ".rst"} and "_build" not in p.parts
+            )
+        listing = self.run_git(
+            "ls-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            "--full-tree",
+            self.commit,
+            "--",
+            root,
+            error=f"cannot list {root} at {self.revision}",
+        )
+        return sorted(p for p in listing.split("\0") if p.endswith((".md", ".rst")))
+
+
+@dataclass
+class Report:
+    failures: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+    def fail(self, message: str) -> None:
+        self.failures.append(message)
+
+    def warn(self, message: str) -> None:
+        self.warnings.append(message)
+
+    def note(self, message: str) -> None:
+        self.notes.append(message)
+
+
+def first_line(text: str) -> str:
+    for line in text.split("\n"):
+        if line.strip():
+            return line.strip()[:80]
+    return "<empty>"
+
+
+def command_lines(body: str) -> list[str]:
+    return [line for line in body.split("\n") if line.strip()]
+
+
+def tiling(
+    target: list[str], pieces: list[list[str]], pages: list[str] | None = None
+) -> list[int] | None:
+    """Return indexes of two or more pieces that join into target.
+
+    Every target line must appear exactly once and in its original order. Pieces
+    on the same page keep their order on it; pieces on different pages may come in any order.
+    """
+    names = list(dict.fromkeys(pages or [""] * len(pieces)))
+    group = [names.index(page) for page in pages] if pages else [0] * len(pieces)
+    failed: set[tuple[int, tuple[int, ...]]] = set()
+
+    def search(
+        position: int, last: tuple[int, ...], chosen: list[int]
+    ) -> list[int] | None:
+        if position == len(target):
+            return chosen if len(chosen) >= 2 else None
+        if (position, last) in failed:
+            return None
+        for index, lines in enumerate(pieces):
+            page = group[index]
+            if index <= last[page] or not lines:
+                continue
+            if target[position : position + len(lines)] == lines:
+                after = last[:page] + (index,) + last[page + 1 :]
+                found = search(position + len(lines), after, [*chosen, index])
+                if found is not None:
+                    return found
+        # Past the first piece every completion has two pieces, so a failure
+        # from this state holds for every path that reaches it.
+        if position:
+            failed.add((position, last))
+        return None
+
+    return search(0, (-1,) * len(names), []) if target else None
+
+
+@dataclass(frozen=True)
+class Block:
+    """A fenced block, the page it is on and its place among that page's blocks."""
+
+    info: str
+    body: str
+    path: str
+    position: int
+
+    @property
+    def lines(self) -> list[str]:
+        return command_lines(self.body)
+
+    @property
+    def label(self) -> str:
+        return f"({self.info or 'no language'}): {first_line(self.body)}"
+
+
+def page_blocks(pages: list[Page]) -> list[Block]:
+    return [
+        Block(info, body, page.path, position)
+        for page in pages
+        for position, (info, body) in enumerate(page.fences)
+    ]
+
+
+def block_diff(old: str, new: str) -> str:
+    diff = difflib.unified_diff(
+        old.split("\n"), new.split("\n"), "base", "head", lineterm="", n=0
+    )
+    return "\n      ".join(line for line in diff if not line.startswith(("---", "+++")))
+
+
+def joined(pieces: list[Block]) -> str:
+    """Describe how pieces were joined: in order, or in order on each page they span."""
+    paths = list(dict.fromkeys(piece.path for piece in pieces))
+    if len(paths) < 2:
+        return "every line kept in order"
+    return f"across {', '.join(paths)}, every line kept in order on each page"
+
+
+def replaced_in_place(
+    base_pages: list[Page],
+    head_pages: list[Page],
+    removed: list[Block],
+    added: list[Block],
+) -> list[tuple[Block, Block]]:
+    """Pair removed and added blocks of one language between the same kept blocks of a page."""
+    pairs: list[tuple[Block, Block]] = []
+    heads = {page.path: page for page in head_pages}
+    for page in base_pages:
+        head = heads.get(page.path)
+        if head is None:
+            continue
+        matcher = difflib.SequenceMatcher(
+            None,
+            [tuple(command_lines(body)) for _, body in page.fences],
+            [tuple(command_lines(body)) for _, body in head.fences],
+            autojunk=False,
+        )
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag != "replace":
+                continue
+            new = [b for b in added if b.path == head.path and j1 <= b.position < j2]
+            for block in removed:
+                if block.path != page.path or not i1 <= block.position < i2:
+                    continue
+                same_info = [b for b in new if b.info == block.info]
+                if same_info:
+                    other = max(
+                        same_info,
+                        key=lambda b: difflib.SequenceMatcher(
+                            None, block.body, b.body
+                        ).ratio(),
+                    )
+                    new.remove(other)
+                    pairs.append((block, other))
+    return pairs
+
+
+def compare_fences(
+    base: Page,
+    head_pages: list[Page],
+    report: Report,
+    base_subpages: list[Page] | None = None,
+) -> None:
+    base_pages = [base, *(base_subpages or [])]
+    added = page_blocks(head_pages)
+    removed: list[Block] = []
+    for block in page_blocks(base_pages):
+        same = next((i for i, b in enumerate(added) if b.body == block.body), None)
+        if same is None:
+            removed.append(block)
+        else:
+            del added[same]
+    for block in list(removed):
+        same = next((i for i, b in enumerate(added) if b.lines == block.lines), None)
+        if same is not None:
+            removed.remove(block)
+            del added[same]
+            report.note(f"fenced block changed only in blank lines {block.label}")
+    for block in list(removed):
+        parts = tiling(block.lines, [b.lines for b in added], [b.path for b in added])
+        if parts:
+            pieces = [added[i] for i in parts]
+            removed.remove(block)
+            for i in sorted(parts, reverse=True):
+                del added[i]
+            report.warn(
+                f"fenced block split into {len(parts)} blocks, {joined(pieces)} {block.label}"
+            )
+    index = 0
+    while index < len(added):
+        block = added[index]
+        parts = tiling(
+            block.lines, [b.lines for b in removed], [b.path for b in removed]
+        )
+        if parts:
+            pieces = [removed[i] for i in parts]
+            for i in sorted(parts, reverse=True):
+                del removed[i]
+            del added[index]
+            report.warn(
+                f"{len(parts)} fenced blocks merged into one, {joined(pieces)} {block.label}"
+            )
+        else:
+            index += 1
+    unpaired: list[Block] = []
+    for block in removed:
+        best, ratio = None, 0.0
+        for candidate in added:
+            score = difflib.SequenceMatcher(None, block.body, candidate.body).ratio()
+            if score > ratio:
+                best, ratio = candidate, score
+        if best is not None and ratio >= CHANGED_RATIO:
+            added.remove(best)
+            report.fail(
+                f"fenced block changed {block.label}\n      {block_diff(block.body, best.body)}"
+            )
+        else:
+            unpaired.append(block)
+    # A block rewritten too far to look similar still sits where the old one did.
+    for block, other in replaced_in_place(base_pages, head_pages, unpaired, added):
+        unpaired.remove(block)
+        added.remove(other)
+        report.fail(
+            f"fenced block replaced in place {block.label}\n      {block_diff(block.body, other.body)}"
+        )
+    for block in unpaired:
+        report.warn(f"fenced block removed {block.label}")
+    for block in added:
+        report.note(f"fenced block added: {first_line(block.body)}")
+
+
+def column_names(row: Row) -> list[str]:
+    """Name each cell of a row by its column title, so tables compare by column."""
+    if not row.header:
+        return [f"column {index}" for index in range(1, len(row.cells) + 1)]
+    names: list[str] = []
+    counts: dict[str, int] = {}
+    for index, title in enumerate(row.header, start=1):
+        name = title_name(title)
+        if name in PROSE_COLUMNS:
+            name = "description"
+        name = name or f"column {index}"
+        counts[name] = counts.get(name, 0) + 1
+        names.append(name if counts[name] == 1 else f"{name} {counts[name]}")
+    return names
+
+
+def columns(row: Row) -> dict[str, str]:
+    names = column_names(row)
+    cells = list(row.cells) + [""] * (len(names) - len(row.cells))
+    return dict(zip(names, cells))
+
+
+def is_prose(name: str) -> bool:
+    return name == "description" or name.startswith("description ")
+
+
+def same_wording(old: str, new: str) -> bool:
+    """Treat markup, whitespace and a trailing full stop, colon or semicolon as layout."""
+
+    def normalize(text: str) -> str:
+        return plain(text).rstrip(".;:").rstrip()
+
+    return normalize(old) == normalize(new)
+
+
+def renamed_columns(row: Row, other: Row) -> dict[str, str]:
+    """Pair value columns that only one row has and that sit at the same position."""
+    before, after = column_names(row), column_names(other)
+    return {
+        old: new
+        for old, new in zip(before, after)
+        if old not in after
+        and new not in before
+        and not is_prose(old)
+        and not is_prose(new)
+    }
+
+
+def cell_changes(row: Row, other: Row) -> tuple[list[str], list[str], list[str]]:
+    """Return the changed value, description and layout-only cells of two rows."""
+    before, after = columns(row), columns(other)
+    renamed = renamed_columns(row, other)
+    values: list[str] = []
+    prose: list[str] = []
+    layout: list[str] = []
+    for name, old in before.items():
+        target = renamed.get(name, name)
+        if target not in after or after[target] == old:
+            continue
+        label = name if target == name else f"{name} (now {target})"
+        change = f"{label}: {old} -> {after[target]}"
+        if not is_prose(name):
+            if plain(old) == plain(after[target]):
+                layout.append(label)
+            else:
+                values.append(change)
+        elif same_wording(old, after[target]):
+            layout.append(label)
+        else:
+            prose.append(change)
+    return values, prose, layout
+
+
+def column_titles(row: Row) -> dict[str, str]:
+    titles = row.header or tuple(column_names(row))
+    return dict(zip(column_names(row), titles))
+
+
+def report_columns(
+    dropped: dict[tuple[tuple[str, ...], str], list[str]],
+    added: dict[tuple[tuple[str, ...], str], int],
+    renamed: dict[tuple[tuple[str, ...], str, str], int],
+    report: Report,
+) -> None:
+    """Report each dropped, renamed or added column once per table instead of per row."""
+    for (header, old, new), count in renamed.items():
+        report.warn(
+            f"table column {old} renamed to {new} in the table headed "
+            f"{' | '.join(header)} ({count} matched row(s)); its values were compared "
+            "under the new title; confirm the new title means the same"
+        )
+    for (header, title), cells in dropped.items():
+        values = list(dict.fromkeys(cell for cell in cells if cell))
+        shown = ", ".join(values[:6]) + (", ..." if len(values) > 6 else "")
+        report.warn(
+            f"table column {title} dropped from the table headed "
+            f"{' | '.join(header)} ({len(cells)} matched row(s); values: "
+            f"{shown or 'none'}); confirm each value is still stated or no longer applies"
+        )
+    for (header, title), count in added.items():
+        report.note(
+            f"table column {title} added to the table headed "
+            f"{' | '.join(header)} ({count} matched row(s))"
+        )
+
+
+def compare_rows(base: Page, head_pages: list[Page], report: Report) -> None:
+    dropped: dict[tuple[tuple[str, ...], str], list[str]] = {}
+    added: dict[tuple[tuple[str, ...], str], int] = {}
+    renamed: dict[tuple[tuple[str, ...], str, str], int] = {}
+    # Keys are matched without markup, so a key that only gains or loses
+    # backticks or emphasis still compares its row.
+    head_rows: dict[str, list[Row]] = {}
+    for page in head_pages:
+        for key, rows in page.rows.items():
+            head_rows.setdefault(plain(key), []).extend(rows)
+    base_rows: dict[str, tuple[str, list[Row]]] = {}
+    for key, rows in base.rows.items():
+        base_rows.setdefault(plain(key), (key, []))[1].extend(rows)
+    for group, (key, rows) in base_rows.items():
+        kept = head_rows.get(group, [])
+        unmatched: list[Row] = []
+        # Match unchanged rows first, by column title and value rather than by
+        # row text, so swapped headers above the same cells count as a change.
+        for row in rows:
+            same = next(
+                (other for other in kept if columns(other) == columns(row)), None
+            )
+            if same is None:
+                unmatched.append(row)
+            else:
+                kept.remove(same)
+        for row in unmatched:
+            if not kept:
+                report.warn(f"table row removed: {row.text}")
+                continue
+            other = min(
+                kept, key=lambda candidate: len(cell_changes(row, candidate)[0])
+            )
+            kept.remove(other)
+            before, after = columns(row), columns(other)
+            pairs = renamed_columns(row, other)
+            old_titles, new_titles = column_titles(row), column_titles(other)
+            for old, new in pairs.items():
+                key_renamed = (row.header, old_titles[old], new_titles[new])
+                renamed[key_renamed] = renamed.get(key_renamed, 0) + 1
+            for name, title in old_titles.items():
+                if name not in after and name not in pairs:
+                    dropped.setdefault((row.header, title), []).append(before[name])
+            for name, title in new_titles.items():
+                if name not in before and name not in pairs.values():
+                    key_added = (other.header, title)
+                    added[key_added] = added.get(key_added, 0) + 1
+            values, prose, layout = cell_changes(row, other)
+            rows_diff = f"\n      - {row.text}\n      + {other.text}"
+            if row.header != other.header:
+                rows_diff = (
+                    f"\n      - {' | '.join(row.header)}: {row.text}"
+                    f"\n      + {' | '.join(other.header)}: {other.text}"
+                )
+            if values:
+                report.fail(
+                    f"table row changed for {key} ({'; '.join(values)}):{rows_diff}"
+                )
+            elif prose:
+                report.warn(f"table row description changed for {key}:{rows_diff}")
+            elif layout:
+                report.note(
+                    f"table row {key}: only punctuation, spacing or markup changed in "
+                    f"{', '.join(layout)}"
+                )
+    report_columns(dropped, added, renamed, report)
+    # Every head row still listed was not matched to a base row.
+    for rows in head_rows.values():
+        for row in rows:
+            report.note(f"table row added: {row.text}")
+
+
+def split_link(link: str) -> tuple[str, str]:
+    path, _, fragment = link.partition("#")
+    return path, fragment
+
+
+def inbound_fragments(
+    tree: Tree, docs_root: str, page_path: str
+) -> dict[str, list[str]]:
+    """Map fragments other documents use for the page to the documents using them."""
+    stem = posixpath.splitext(posixpath.basename(page_path))[0]
+    pattern = re.compile(
+        rf"(?<![\w-]){re.escape(stem)}\.(?:md|html)#([A-Za-z0-9_.:-]+)"
+    )
+    found: dict[str, list[str]] = {}
+    for document in tree.documents(docs_root):
+        if document == page_path:
+            continue
+        text = tree.read(document) or ""
+        for fragment in pattern.findall(text):
+            found.setdefault(fragment, []).append(document)
+    return found
+
+
+def check_anchors(
+    base: Page, head: Page, tree: Tree, docs_root: str, report: Report
+) -> None:
+    head_anchors = set(head.anchors)
+    lost = [
+        anchor for anchor in dict.fromkeys(base.anchors) if anchor not in head_anchors
+    ]
+    inbound = inbound_fragments(tree, docs_root, head.path)
+    own = {
+        fragment
+        for _, link in head.links
+        for path, fragment in [split_link(link)]
+        if not path and fragment
+    }
+    for anchor in lost:
+        users = inbound.get(anchor, [])
+        if users:
+            report.fail(f"anchor #{anchor} removed but linked from {', '.join(users)}")
+        elif anchor in own:
+            report.fail(f"anchor #{anchor} removed but the page still links to it")
+        else:
+            report.warn(
+                f"anchor #{anchor} no longer defined (preserve it with <span id> if it was published)"
+            )
+    for fragment, users in sorted(inbound.items()):
+        if fragment not in head_anchors and fragment not in lost:
+            report.fail(
+                f"inbound link to #{fragment} from {', '.join(users)} has no target"
+            )
+
+
+def check_duplicate_anchors(page: Page, report: Report) -> None:
+    duplicates = {a for a in page.anchors if page.anchors.count(a) > 1}
+    for anchor in sorted(duplicates):
+        report.fail(f"anchor #{anchor} is defined more than once in {page.path}")
+
+
+def check_links(page: Page, tree: Tree, report: Report) -> None:
+    anchors = set(page.anchors)
+    page_dir = posixpath.dirname(page.path)
+    cache: dict[str, Page | None] = {}
+    for number, link in page.links:
+        where = f"{page.path} line {number}"
+        path, fragment = split_link(link)
+        if re.match(r"^[a-z][a-z0-9+.-]*:", link, re.I) or link.startswith("//"):
+            continue
+        if not path:
+            if fragment and fragment not in anchors:
+                report.fail(f"{where}: link #{fragment} has no target on the page")
+            continue
+        target = posixpath.normpath(posixpath.join(page_dir, path))
+        if target == ".." or target.startswith("../"):
+            report.fail(f"{where}: link target {path} is outside the repository")
+            continue
+        if not target.endswith((".md", ".rst")):
+            if not tree.exists(target):
+                report.fail(f"{where}: link target {target} does not exist")
+            continue
+        if target not in cache:
+            source = tree.read(target)
+            cache[target] = parse_page(target, source) if source is not None else None
+        target_page = cache[target]
+        if target_page is None:
+            report.fail(f"{where}: link target {target} does not exist")
+        elif (
+            fragment
+            and target.endswith(".md")
+            and fragment not in set(target_page.anchors)
+        ):
+            report.fail(f"{where}: {target} has no anchor #{fragment}")
+
+
+def repo_path(path: str) -> str:
+    """Spell a repository path the way git lists it: forward slashes, no dot parts."""
+    return posixpath.normpath(path.replace("\\", "/"))
+
+
+def run(
+    repo: Path,
+    base_rev: str,
+    head_rev: str,
+    page_path: str,
+    extra: list[str],
+    docs_root: str,
+) -> Report:
+    report = Report()
+    page_path = repo_path(page_path)
+    extra = [repo_path(path) for path in extra]
+    base_tree, head_tree = Tree(repo, base_rev), Tree(repo, head_rev)
+    base_source = base_tree.read(page_path)
+    head_source = head_tree.read(page_path)
+    if head_source is None:
+        report.fail(f"{page_path} does not exist at {head_rev}")
+        return report
+    head = parse_page(page_path, head_source)
+    head_pages = [head]
+    for path in extra:
+        source = head_tree.read(path)
+        if source is None:
+            report.fail(f"{path} does not exist at {head_rev}")
+        else:
+            head_pages.append(parse_page(path, source))
+    if base_source is None:
+        report.note(
+            f"{page_path} does not exist at {base_rev}; it is checked as a new page, "
+            "so only the link and duplicate anchor checks apply"
+        )
+    else:
+        base = parse_page(page_path, base_source)
+        # A named subpage that already existed contributes its base blocks and
+        # rows, so a changed copy on either page is compared, not added.
+        old_pages = [
+            parse_page(path, source)
+            for path in extra
+            if (source := base_tree.read(path)) is not None
+        ]
+        pooled = Page(page_path, rows={k: list(v) for k, v in base.rows.items()})
+        for old in old_pages:
+            for key, rows in old.rows.items():
+                pooled.rows.setdefault(key, []).extend(rows)
+        compare_fences(base, head_pages, report, old_pages)
+        compare_rows(pooled, head_pages, report)
+        check_anchors(base, head, head_tree, docs_root, report)
+    # Every head page is published, whether or not it existed at the base.
+    for page in head_pages:
+        check_duplicate_anchors(page, report)
+        check_links(page, head_tree, report)
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("base", help="merge base revision")
+    parser.add_argument(
+        "head", help=f"head revision, or {WORKTREE} for the working tree"
+    )
+    parser.add_argument("page", help="repository path of the refactored page")
+    parser.add_argument(
+        "extra", nargs="*", help="head paths that received moved material"
+    )
+    parser.add_argument(
+        "--repo", default=".", type=Path, help="repository root (default: .)"
+    )
+    parser.add_argument(
+        "--docs-root", default="docs", help="documentation root for inbound links"
+    )
+    args = parser.parse_args(argv)
+    try:
+        report = run(
+            args.repo.resolve(),
+            args.base,
+            args.head,
+            args.page,
+            args.extra,
+            args.docs_root,
+        )
+    except GitError as error:
+        print(f"ERROR: {error}; nothing was compared", file=sys.stderr)
+        return 2
+    for title, items in (
+        ("FAIL", report.failures),
+        ("WARN", report.warnings),
+        ("INFO", report.notes),
+    ):
+        for item in items:
+            print(f"{title}: {item}")
+    print(
+        f"{len(report.failures)} failure(s), {len(report.warnings)} warning(s), "
+        f"{len(report.notes)} note(s) for {args.page} ({args.base} -> {args.head})"
+    )
+    return 1 if report.failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
