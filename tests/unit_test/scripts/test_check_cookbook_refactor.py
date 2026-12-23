@@ -367,3 +367,23 @@ def test_main_exit_status(repo: Path, capsys: pytest.CaptureFixture[str]) -> Non
     )
     out = capsys.readouterr().out
     assert "FAIL: fenced block changed" in out
+
+
+def test_an_unknown_base_stops_the_check(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(checker.GitError, match="nonexistent-base is not a commit"):
+        checker.run(
+            repo,
+            "nonexistent-base",
+            checker.WORKTREE,
+            "docs/cookbook/demo.md",
+            [],
+            "docs",
+        )
+    argv = ["nonexistent-base", checker.WORKTREE, "docs/cookbook/demo.md"]
+    assert checker.main([*argv, "--repo", str(repo)]) == 2
+    captured = capsys.readouterr()
+    assert "ERROR: nonexistent-base is not a commit" in captured.err
+    assert "nothing was compared" in captured.err
+    assert captured.out == ""

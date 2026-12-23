@@ -32,8 +32,11 @@ The script compares the base and head versions of the page and reports:
 
 Removed blocks and rows are warnings because a D8 refactor may delete a copy
 that a shared guide already owns. Confirm each one in the PR description.
-The exit status is 1 when any check fails, otherwise 0. Only the standard
-library and ``git`` are used.
+The exit status is 1 when any check fails and 0 otherwise. It is 2, with
+nothing compared, when a revision is not a commit in the repository, for
+example a merge base that a shallow clone does not contain, or when git cannot
+read a file. A page that is absent at a valid base is checked as a new page.
+Only the standard library and ``git`` are used.
 """
 
 from __future__ import annotations
@@ -175,33 +178,77 @@ def parse_page(path: str, source: str) -> Page:
     return page
 
 
+class GitError(RuntimeError):
+    """A revision or file could not be read, so no comparison was made."""
+
+
 class Tree:
-    """Read files from a git revision or from the working tree."""
+    """Read files from a git revision or from the working tree.
+
+    A revision is resolved to a commit when the tree is created, so a mistyped
+    or unfetched revision stops the check instead of making every page look new.
+    After that, a path the commit does not contain reads as ``None``, while a
+    git command that fails raises ``GitError``.
+    """
 
     def __init__(self, repo: Path, revision: str) -> None:
         self.repo = repo
         self.revision = revision
+        self.commit = ""
+        if revision != WORKTREE:
+            self.commit = self.run_git(
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                f"{revision}^{{commit}}",
+                error=(
+                    f"{revision} is not a commit in {repo}; fetch it first "
+                    "(a shallow clone may not contain the merge base)"
+                ),
+            ).strip()
+
+    def run_git(self, *args: str, error: str) -> str:
+        result = subprocess.run(
+            ["git", "-C", str(self.repo), *args], capture_output=True
+        )
+        if result.returncode != 0:
+            detail = result.stderr.decode("utf-8", errors="replace").strip()
+            raise GitError(f"{error}: {detail}" if detail else error)
+        return result.stdout.decode("utf-8", errors="replace")
+
+    def entry(self, path: str) -> tuple[str, str] | None:
+        """Return the object type and id of a path in the commit, if present."""
+        listing = self.run_git(
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            self.commit,
+            "--",
+            path,
+            error=f"cannot list {path} at {self.revision}",
+        )
+        for entry in listing.split("\0"):
+            meta, _, name = entry.partition("\t")
+            if name == path:
+                _, kind, oid = meta.split()
+                return kind, oid
+        return None
 
     def read(self, path: str) -> str | None:
         if self.revision == WORKTREE:
             file = self.repo / path
             return file.read_text(encoding="utf-8") if file.is_file() else None
-        result = subprocess.run(
-            ["git", "-C", str(self.repo), "show", f"{self.revision}:{path}"],
-            capture_output=True,
-        )
-        if result.returncode != 0:
+        entry = self.entry(path)
+        if entry is None or entry[0] != "blob":
             return None
-        return result.stdout.decode("utf-8", errors="replace")
+        return self.run_git(
+            "cat-file", "blob", entry[1], error=f"cannot read {path} at {self.revision}"
+        )
 
     def exists(self, path: str) -> bool:
         if self.revision == WORKTREE:
             return (self.repo / path).exists()
-        result = subprocess.run(
-            ["git", "-C", str(self.repo), "cat-file", "-e", f"{self.revision}:{path}"],
-            capture_output=True,
-        )
-        return result.returncode == 0
+        return self.entry(path) is not None
 
     def documents(self, root: str) -> list[str]:
         if self.revision == WORKTREE:
@@ -213,26 +260,18 @@ class Tree:
                 for p in base.rglob("*")
                 if p.suffix in {".md", ".rst"} and "_build" not in p.parts
             )
-        result = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(self.repo),
-                "ls-tree",
-                "-r",
-                "--name-only",
-                self.revision,
-                "--",
-                root,
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=True,
+        listing = self.run_git(
+            "ls-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            "--full-tree",
+            self.commit,
+            "--",
+            root,
+            error=f"cannot list {root} at {self.revision}",
         )
-        return sorted(
-            p for p in result.stdout.split("\n") if p.endswith((".md", ".rst"))
-        )
+        return sorted(p for p in listing.split("\0") if p.endswith((".md", ".rst")))
 
 
 @dataclass
@@ -500,6 +539,9 @@ def check_links(head: Page, tree: Tree, report: Report) -> None:
                 )
             continue
         target = posixpath.normpath(posixpath.join(page_dir, path))
+        if target == ".." or target.startswith("../"):
+            report.fail(f"line {number}: link target {path} is outside the repository")
+            continue
         if not target.endswith((".md", ".rst")):
             if not tree.exists(target):
                 report.fail(f"line {number}: link target {target} does not exist")
@@ -569,9 +611,18 @@ def main(argv: list[str] | None = None) -> int:
         "--docs-root", default="docs", help="documentation root for inbound links"
     )
     args = parser.parse_args(argv)
-    report = run(
-        args.repo.resolve(), args.base, args.head, args.page, args.extra, args.docs_root
-    )
+    try:
+        report = run(
+            args.repo.resolve(),
+            args.base,
+            args.head,
+            args.page,
+            args.extra,
+            args.docs_root,
+        )
+    except GitError as error:
+        print(f"ERROR: {error}; nothing was compared", file=sys.stderr)
+        return 2
     for title, items in (
         ("FAIL", report.failures),
         ("WARN", report.warnings),
