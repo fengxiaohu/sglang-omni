@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,8 @@ SCRIPT = (
 spec = importlib.util.spec_from_file_location("check_cookbook_refactor", SCRIPT)
 checker = importlib.util.module_from_spec(spec)
 assert spec.loader is not None
+# The script's dataclasses resolve their module through sys.modules while the class body runs.
+sys.modules[spec.name] = checker
 spec.loader.exec_module(checker)
 
 BASE_PAGE = """# Demo ASR
