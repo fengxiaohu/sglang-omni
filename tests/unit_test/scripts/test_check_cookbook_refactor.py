@@ -333,6 +333,39 @@ def test_compare_rows_reports_a_dropped_column_once_per_table() -> None:
     ]
 
 
+def test_compare_rows_fails_when_column_titles_are_swapped_above_the_same_row() -> None:
+    base = checker.parse_page(
+        "p.md",
+        "| Parameter | Type | Default |\n|---|---|---|\n| `top_k` | int | 30 |\n",
+    )
+    head = checker.parse_page(
+        "p.md",
+        "| Parameter | Default | Type |\n|---|---|---|\n| `top_k` | int | 30 |\n",
+    )
+    report = checker.Report()
+    checker.compare_rows(base, [head], report)
+    assert len(report.failures) == 1
+    assert "`top_k` (type: int -> 30; default: 30 -> int)" in report.failures[0]
+
+
+def test_compare_rows_keys_rows_by_the_parameter_column_wherever_it_sits() -> None:
+    base = checker.parse_page("p.md", TYPED_TABLE)
+    moved = (
+        "| Description | Default | Parameter | Type |\n|---|---|---|---|\n"
+        "| Top-k sampling | `30` | `top_k` | int |\n"
+        "| Top-p sampling | `0.8` | `top_p` | float |\n"
+    )
+    report = checker.Report()
+    checker.compare_rows(base, [checker.parse_page("p.md", moved)], report)
+    assert report.failures == [] and report.warnings == [] and report.notes == []
+    report = checker.Report()
+    changed = checker.parse_page("p.md", moved.replace("`30`", "`20`"))
+    checker.compare_rows(base, [changed], report)
+    assert len(report.failures) == 1
+    assert "`top_k` (default: `30` -> `20`)" in report.failures[0]
+    assert report.warnings == [] and report.notes == []
+
+
 def git(repo: Path, *args: str) -> str:
     return subprocess.run(
         ["git", "-C", str(repo), *args],

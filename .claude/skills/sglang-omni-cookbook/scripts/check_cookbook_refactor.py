@@ -20,13 +20,15 @@ The script compares the base and head versions of the page and reports:
   one, is a warning only when the new blocks hold every line of the old ones
   exactly once and in the same order; a block that gained, lost or reordered a
   line is a changed block. A block that changed only in blank lines is a note;
-* table rows whose first cell matches but whose value cells changed (fail),
-  rows whose description changed (warn) or changed only in spacing or a
-  trailing full stop (info), rows that disappeared (warn) and rows that
-  appeared (info). Cells are compared by column title, so a row keeps its
-  match when a column is reordered or dropped. Columns titled Description,
-  Usage, Notes or similar hold descriptions; every other column holds values,
-  such as the name, type or default;
+* table rows whose name matches but whose value cells changed (fail), rows
+  whose description changed (warn) or changed only in spacing or a trailing
+  full stop (info), rows that disappeared (warn) and rows that appeared
+  (info). A row is named by its Parameter, Option, Flag or Argument column
+  wherever that column sits, and otherwise by its first cell. Cells are
+  compared by column title, so a reordered column still matches and swapped
+  column titles above the same cells are a change. Columns titled
+  Description, Usage, Notes or similar hold descriptions; every other column
+  holds values, such as the name, type or default;
 * table columns that a matched row lost (warn, once per table, with the values
   that column held) or gained (info);
 * heading slugs and explicit ``id`` anchors that the head no longer defines
@@ -84,6 +86,21 @@ PROSE_COLUMNS = {
     "usage",
 }
 COLUMN_ALIASES = {"default value": "default", "parameter name": "parameter"}
+# Header titles of a column that names the row. When a table has one, rows are
+# matched by its cell wherever the column sits; otherwise by the first cell.
+KEY_COLUMNS = {"argument", "flag", "option", "parameter"}
+
+
+def title_name(title: str) -> str:
+    """Normalize a header title: no markup, lower case, aliases resolved."""
+    name = " ".join(re.sub(r"[`*]", "", title).lower().split())
+    return COLUMN_ALIASES.get(name, name)
+
+
+def key_index(header: tuple[str, ...]) -> int:
+    return next(
+        (i for i, title in enumerate(header) if title_name(title) in KEY_COLUMNS), 0
+    )
 
 
 def slugify(title: str) -> str:
@@ -127,8 +144,11 @@ def parse_page(path: str, source: str) -> Page:
     in_table = False
 
     def add_row(cells: list[str], row_header: tuple[str, ...]) -> None:
-        if cells and cells[0]:
-            page.rows.setdefault(cells[0], []).append(Row(row_header, tuple(cells)))
+        index = key_index(row_header)
+        if index < len(cells) and cells[index]:
+            page.rows.setdefault(cells[index], []).append(
+                Row(row_header, tuple(cells))
+            )
 
     for number, line in enumerate(source.replace("\r\n", "\n").split("\n"), start=1):
         match = FENCE_RE.match(line)
@@ -407,8 +427,7 @@ def column_names(row: Row) -> list[str]:
     names: list[str] = []
     counts: dict[str, int] = {}
     for index, title in enumerate(row.header, start=1):
-        name = " ".join(re.sub(r"[`*]", "", title).lower().split())
-        name = COLUMN_ALIASES.get(name, name)
+        name = title_name(title)
         if name in PROSE_COLUMNS:
             name = "description"
         name = name or f"column {index}"
@@ -490,11 +509,18 @@ def compare_rows(base: Page, head_pages: list[Page], report: Report) -> None:
             head_rows.setdefault(key, []).extend(rows)
     for key, rows in base.rows.items():
         kept = head_rows.get(key, [])
+        unmatched: list[Row] = []
+        # Match unchanged rows first, by column title and value rather than by
+        # row text, so swapped headers above the same cells count as a change.
         for row in rows:
-            same = next((other for other in kept if other.text == row.text), None)
-            if same is not None:
+            same = next(
+                (other for other in kept if columns(other) == columns(row)), None
+            )
+            if same is None:
+                unmatched.append(row)
+            else:
                 kept.remove(same)
-                continue
+        for row in unmatched:
             if not kept:
                 report.warn(f"table row removed: {row.text}")
                 continue
@@ -510,6 +536,11 @@ def compare_rows(base: Page, head_pages: list[Page], report: Report) -> None:
                     added[key_added] = added.get(key_added, 0) + 1
             values, prose, layout = cell_changes(row, other)
             rows_diff = f"\n      - {row.text}\n      + {other.text}"
+            if row.header != other.header:
+                rows_diff = (
+                    f"\n      - {' | '.join(row.header)}: {row.text}"
+                    f"\n      + {' | '.join(other.header)}: {other.text}"
+                )
             if values:
                 report.fail(
                     f"table row changed for {key} ({'; '.join(values)}):{rows_diff}"
@@ -522,11 +553,10 @@ def compare_rows(base: Page, head_pages: list[Page], report: Report) -> None:
                     f"{', '.join(layout)}"
                 )
     report_columns(dropped, added, report)
-    for key, rows in head_rows.items():
-        base_texts = {row.text for row in base.rows.get(key, [])}
+    # Every head row still listed was not matched to a base row.
+    for rows in head_rows.values():
         for row in rows:
-            if row.text not in base_texts:
-                report.note(f"table row added: {row.text}")
+            report.note(f"table row added: {row.text}")
 
 
 def split_link(link: str) -> tuple[str, str]:
