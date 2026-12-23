@@ -6,7 +6,7 @@ Run from the repository root with the merge base and the head of the change:
     python .claude/skills/sglang-omni-cookbook/scripts/check_cookbook_refactor.py \
         origin/main HEAD docs/cookbook/nemotron3_5_asr.md
 
-``HEAD`` may be any revision, or ``WORKTREE`` to read the uncommitted files.
+HEAD may be any revision, or WORKTREE to read the uncommitted files.
 When a refactor moves material into subpages, name them after the page so that
 blocks and rows found there count as kept rather than removed:
 
@@ -31,7 +31,7 @@ The script compares the base and head versions of the page and reports:
   holds values, such as the name, type or default;
 * table columns that a matched row lost (warn, once per table, with the values
   that column held) or gained (info);
-* heading slugs and explicit ``id`` anchors that the head no longer defines
+* heading slugs and explicit id anchors that the head no longer defines
   (warn), and among those the ones another document or the page itself still
   links to (fail);
 * on the page and on every named subpage, new or not, anchors defined twice
@@ -44,7 +44,7 @@ The exit status is 1 when any check fails and 0 otherwise. It is 2, with
 nothing compared, when a revision is not a commit in the repository, for
 example a merge base that a shallow clone does not contain, or when git cannot
 read a file. A page that is absent at a valid base is checked as a new page.
-Only the standard library and ``git`` are used.
+Only the standard library and git are used.
 """
 
 from __future__ import annotations
@@ -211,10 +211,8 @@ class GitError(RuntimeError):
 class Tree:
     """Read files from a git revision or from the working tree.
 
-    A revision is resolved to a commit when the tree is created, so a mistyped
-    or unfetched revision stops the check instead of making every page look new.
-    After that, a path the commit does not contain reads as ``None``, while a
-    git command that fails raises ``GitError``.
+    The revision must name a commit. A path it lacks reads as None, and a
+    failed git command raises GitError.
     """
 
     def __init__(self, repo: Path, revision: str) -> None:
@@ -328,11 +326,9 @@ def command_lines(body: str) -> list[str]:
 
 
 def tiling(target: list[str], pieces: list[list[str]]) -> list[int] | None:
-    """Return the indexes of two or more pieces, in order, that join into target.
+    """Return indexes of two or more pieces, in order, that join into target.
 
-    The pieces must hold every line of the target exactly once and in its
-    original order, so a split or merge that also adds, drops, repeats or
-    reorders a line is not accepted.
+    Every target line must appear exactly once and in its original order.
     """
 
     def search(start: int, position: int, chosen: list[int]) -> list[int] | None:
