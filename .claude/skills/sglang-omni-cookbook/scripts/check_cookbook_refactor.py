@@ -23,10 +23,15 @@ The script compares the base and head versions of every named page and reports:
   head version, so each copy of a repeated command keeps its own place; only
   blocks that left their place are matched elsewhere, as moves. A removed
   block whose place between kept blocks holds a new block of the same
-  language was replaced (fail), however little of it is left. When a copy
-  left its place and no new block took it, the copy is removed (warn), since
-  a move and a replacement cannot be told apart there. A block that changed
-  only in blank lines is a note;
+  language was replaced (fail), however little of it is left. A block that
+  moved, elsewhere on the page or to another named page, while a new block of
+  the same language took its old place is a warning: the new block may
+  replace it. When a copy left its place and no new block took it, the copy
+  is removed (warn), since a move and a replacement cannot be told apart
+  there. A block that changed only in blank lines is a note, except that a
+  blank line directly after a line ending in a backslash ends the command, so
+  adding or removing one is a change. A fence indented inside a list item is
+  compared without that indentation;
 * table rows whose name matches but whose value cells changed (fail), rows
   whose description changed (warn) or changed only in spacing, markup or a
   trailing full stop (info), rows that disappeared (warn) and rows that
@@ -47,12 +52,19 @@ The script compares the base and head versions of every named page and reports:
   that column held) or gained (info). A value column whose title changed in
   the same position is renamed (warn, once per table), and its cells are
   compared under the new title;
-* heading slugs and explicit id anchors that a named page no longer defines
-  (warn), and among those the ones another document or the page itself still
-  links to (fail). Links are resolved from the document that holds them, with
-  ./, ../, a leading / for the docs root, percent escapes and x.html for x.md,
-  and are matched by the full target path, never by file name. Links inside
-  fenced code do not count;
+* heading slugs, (label)= targets and explicit id anchors that a named page
+  no longer defines (warn), and among those the ones another document or the
+  page itself still links to (fail). A label directly above a heading with
+  the same slug is one anchor, and links may also use the docutils section id
+  Sphinx gives each heading, such as pip-uv for "pip / uv". Links are
+  inline links, with or without a title or angle brackets, reference
+  definitions, HTML href attributes and links inside directives whose body is
+  Markdown, such as note or tip; links in code fences do not count. Links are
+  resolved from the document that holds them, with ./, ../, a leading / for
+  the docs root, percent escapes and x.html for x.md, and are matched by the
+  full target path, never by file name. A label is global, so a label a named
+  page lost fails only when no head document defines it and a {ref} role
+  still uses it;
 * blocks and rows of every named page that existed at the base are compared
   together, whichever page is new, so moving material between them is not a
   change and changing it on any of them is. Each new page gets a note;
@@ -63,11 +75,21 @@ The script compares the base and head versions of every named page and reports:
 Removed blocks and rows are warnings because a D8 refactor may delete a copy
 that a shared guide already owns. Confirm each one in the PR description.
 The exit status is 1 when any check fails and 0 otherwise. It is 2, with
-nothing compared, when a revision is not a commit in the repository, for
-example a merge base that a shallow clone does not contain, or when git cannot
-read a file. A page that is absent at a valid base is checked as a new page.
-The results do not depend on the order the pages are named in.
-Only the standard library and git are used.
+nothing compared and an ERROR line, when a revision is not a commit in the
+repository (for example a merge base that a shallow clone does not contain),
+when git cannot be run or cannot read a file that the revision lists (as in a
+partial clone without lazy fetching), when the docs root is not a directory at
+the head, when a named path is a directory, or when a working tree file cannot
+be read. A page that a valid base does not list is checked as a new page.
+The results do not depend on the order the pages are named in, and a UTF-8
+byte order mark is ignored.
+
+Not checked: prose; a parameter renamed in its name cell, which shows as a
+removed row next to an added one; a block whose language changed and nothing
+else; fences indented four or more spaces and tables or fences inside block
+quotes; table body lines without a pipe, which the renderer still treats as
+rows; and pages not named on the command line. Compare these in the rendered
+diff. Only the standard library and git are used.
 """
 
 from __future__ import annotations
