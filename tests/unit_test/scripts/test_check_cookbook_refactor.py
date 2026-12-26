@@ -7,6 +7,7 @@ import importlib.util
 import itertools
 import os
 import random
+import shutil
 import subprocess
 import sys
 import time
@@ -1753,3 +1754,118 @@ def check_random_tables_fail_when_two_titles_swap(seed: int) -> None:
 def test_random_tables_fail_when_two_titles_swap() -> None:
     for seed in range(SEEDS):
         check_random_tables_fail_when_two_titles_swap(seed)
+
+
+# Incoming links and named pages
+
+
+TUNING_HEADINGS = ["Published", *[f"Form {n}" for n in range(1, 12)], "Café"]
+TUNING = (
+    "# Tuning\n\n"
+    + "".join(f"## {title}\n\n" for title in TUNING_HEADINGS)
+    + '(explicit-target)=\n\n## Explicit\n\n<span id="kept-id"></span>\n\n'
+    "See [form 10](#form-10).\n\n```bash\nserve --port 8000\n```\n\n"
+    "| Parameter | Default |\n|---|---|\n| `top_k` | `30` |\n"
+)
+MODEL = "# Model\n\nSee [tuning](model/tuning.md).\n\n```bash\nhf download demo/model\n```\n"
+REFERENCE = "# Reference\n\n```bash\ncurl localhost:8000/health\n```\n"
+LINKS = {
+    "docs/model.md": MODEL,
+    "docs/model/tuning.md": TUNING,
+    "docs/model/reference.md": REFERENCE,
+    "docs/other.md": "# Other\n\n[link](model/tuning.md#published)\n"
+    "[3](model/tuning.md#form-3)\n[e](model/tuning.md#explicit-target)\n\n"
+    "```md\n[fenced](model/tuning.md#form-9)\n```\n",
+    "docs/model/notes.md": "# Notes\n\n[1](tuning.md#form-1) [2](./tuning.md#form-2)\n",
+    "docs/nested/deep/page.md": "# Deep\n\n[4](../../model/tuning.md#form-4)"
+    " [k](../../model/tuning.md#kept-id)\n",
+    "docs/index.md": "# Index\n\n[5](model/../model/./tuning.md#form-5)"
+    " [6](model/tuning.html#form-6) [7](/model/tuning.md#form-7)"
+    " [c](model/tuning.md#caf%C3%A9) [8](model/Tuning.md#form-8)"
+    " [11](../../model/tuning.md#form-11)\n",
+    "docs/qwen/tuning.md": "# Tuning\n\n## Shared\n",
+    "docs/drama/tuning.md": "# Tuning\n\n## Shared\n\n## Drama only\n",
+    "docs/qwen.md": "# Qwen\n\n[q](qwen/tuning.md#shared)\n",
+    "docs/drama.md": "# Drama\n\n[d](drama/tuning.md#drama-only)"
+    " [s](./drama/tuning.md#shared)\n",
+}
+NEW = "# New\n\nSee [tuning](model/tuning.md).\n"
+SUB = "docs/model/tuning.md"
+
+
+def write_files(root: Path, files: dict[str, str | None]) -> None:
+    for name, text in files.items():
+        path = root / name
+        if text is None:
+            path.unlink()
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def commit_all(root: Path, message: str) -> None:
+    git(root, "add", "-A")
+    git(
+        root,
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "user.name=T",
+        "commit",
+        "-qm",
+        message,
+    )
+
+
+@pytest.fixture(scope="module")
+def links_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = tmp_path_factory.mktemp("links") / "repo"
+    write_files(root, LINKS)
+    git(root, "init", "-q", "-b", "main")
+    git(root, "config", "core.autocrlf", "false")
+    commit_all(root, "base")
+    return root
+
+
+@pytest.fixture
+def links(links_template: Path, tmp_path: Path) -> Path:
+    """A copy of a committed docs tree that a test may change and commit."""
+    return Path(shutil.copytree(links_template, tmp_path / "repo"))
+
+
+def new_note(path: str, moved: bool = True) -> str:
+    rest = (
+        "so blocks and rows on it count as moved from the other named pages"
+        if moved
+        else "so only the link and duplicate anchor checks apply"
+    )
+    return f"{path} does not exist at HEAD; it is checked as a new page, {rest}"
+
+
+def assert_messages(actual: list[str], expected: list[str]) -> None:
+    """Match messages one by one; an expected message may end before a diff."""
+    assert len(actual) == len(expected), actual
+    for message, start in zip(actual, expected):
+        assert message.startswith(start), (message, start)
+
+
+def lost(anchor: str, *users: str) -> str:
+    return f"{SUB}: anchor #{anchor} removed but linked from {', '.join(users)}"
+
+
+def test_batched_reads_keep_missing_directories_and_undecodable_files_apart(
+    links: Path,
+) -> None:
+    write_files(links, {"docs/with space.md": "# Spaced\n", "docs/copy.md": MODEL})
+    (links / "docs" / "latin1.md").write_bytes("# Caf\xe9\n".encode("latin-1"))
+    commit_all(links, "more")
+    tree = checker.Tree(links, "HEAD")
+    paths = ["docs/with space.md", "docs/latin1.md", "docs/model", "docs/missing.md"]
+    tree.read_many([*paths, "docs/model.md", "docs/copy.md", "docs/Model.md"])
+    assert tree.texts["docs/with space.md"] == "# Spaced\n"
+    assert tree.texts["docs/latin1.md"] == "# Caf\ufffd\n"
+    assert tree.texts["docs/model"] is None and tree.texts["docs/missing.md"] is None
+    assert tree.texts["docs/model.md"] == tree.texts["docs/copy.md"] == MODEL
+    assert tree.texts["docs/Model.md"] is None
+    assert tree.exists("docs/model") and not tree.exists("docs/missing.md")
+    assert "docs/latin1.md" in tree.documents("docs")

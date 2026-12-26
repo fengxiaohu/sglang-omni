@@ -269,7 +269,7 @@ class GitError(RuntimeError):
 
 
 class Tree:
-    """Read files from a git revision or from the working tree.
+    """Read files from a git revision or from the working tree, each file once.
 
     The revision must name a commit. A path it lacks reads as None, and a
     failed git command raises GitError.
@@ -279,62 +279,108 @@ class Tree:
         self.repo = repo
         self.revision = revision
         self.commit = ""
+        self.texts: dict[str, str | None] = {}
+        self.pages: dict[str, Page | None] = {}
+        self.kinds: dict[str, str] | None = None
+        self.names: dict[Path, set[str]] = {}
         if revision != WORKTREE:
-            self.commit = self.run_git(
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                f"{revision}^{{commit}}",
-                error=(
-                    f"{revision} is not a commit in {repo}; fetch it first "
-                    "(a shallow clone may not contain the merge base)"
-                ),
-            ).strip()
+            self.commit = (
+                self.git(
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    f"{revision}^{{commit}}",
+                    error=(
+                        f"{revision} is not a commit in {repo}; fetch it first "
+                        "(a shallow clone may not contain the merge base)"
+                    ),
+                )
+                .decode()
+                .strip()
+            )
 
-    def run_git(self, *args: str, error: str) -> str:
+    def git(self, *args: str, error: str, data: bytes | None = None) -> bytes:
         result = subprocess.run(
-            ["git", "-C", str(self.repo), *args], capture_output=True
+            ["git", "-C", str(self.repo), *args], input=data, capture_output=True
         )
         if result.returncode != 0:
             detail = result.stderr.decode("utf-8", errors="replace").strip()
             raise GitError(f"{error}: {detail}" if detail else error)
-        return result.stdout.decode("utf-8", errors="replace")
+        return result.stdout
 
-    def entry(self, path: str) -> tuple[str, str] | None:
-        """Return the object type and id of a path in the commit, if present."""
-        listing = self.run_git(
-            "ls-tree",
-            "-z",
-            "--full-tree",
-            self.commit,
-            "--",
-            path,
-            error=f"cannot list {path} at {self.revision}",
+    def listing(self) -> dict[str, str]:
+        """Map every path in the commit, directories included, to its object type."""
+        if self.kinds is None:
+            output = self.git(
+                "ls-tree",
+                "-r",
+                "-t",
+                "-z",
+                "--full-tree",
+                self.commit,
+                error=f"cannot list the files at {self.revision}",
+            )
+            self.kinds = {}
+            for entry in output.decode("utf-8", errors="replace").split("\0"):
+                meta, _, name = entry.partition("\t")
+                if name:
+                    self.kinds[name] = meta.split()[1]
+        return self.kinds
+
+    def read_many(self, paths: list[str]) -> None:
+        """Read every path not read yet, with one git call for all of them."""
+        wanted = [path for path in dict.fromkeys(paths) if path not in self.texts]
+        for path in wanted:
+            self.texts[path] = None
+        if self.revision == WORKTREE:
+            for path in wanted:
+                file = self.worktree_path(path)
+                if file is not None and file.is_file():
+                    self.texts[path] = file.read_bytes().decode(
+                        "utf-8", errors="replace"
+                    )
+            return
+        names = [path for path in wanted if path and "\n" not in path]
+        if not names:
+            return
+        output = self.git(
+            "cat-file",
+            "--batch",
+            data="".join(f"{self.commit}:{path}\n" for path in names).encode(),
+            error=f"cannot read {len(names)} file(s) at {self.revision}",
         )
-        for entry in listing.split("\0"):
-            meta, _, name = entry.partition("\t")
-            if name == path:
-                _, kind, oid = meta.split()
-                return kind, oid
-        return None
+        # Each object is a header line, its content and a newline; a path the
+        # commit lacks is one line ending in missing or ambiguous.
+        position = 0
+        for path in names:
+            end = output.index(b"\n", position)
+            header = output[position:end]
+            position = end + 1
+            if header.endswith((b" missing", b" ambiguous")):
+                continue
+            _, kind, size = header.split()
+            body = output[position : position + int(size)]
+            position += int(size) + 1
+            if kind == b"blob":
+                self.texts[path] = body.decode("utf-8", errors="replace")
 
     def read(self, path: str) -> str | None:
-        if self.revision == WORKTREE:
-            file = self.worktree_path(path)
-            if file is None or not file.is_file():
-                return None
-            return file.read_bytes().decode("utf-8", errors="replace")
-        entry = self.entry(path)
-        if entry is None or entry[0] != "blob":
-            return None
-        return self.run_git(
-            "cat-file", "blob", entry[1], error=f"cannot read {path} at {self.revision}"
-        )
+        self.read_many([path])
+        return self.texts[path]
+
+    def page(self, path: str) -> Page | None:
+        """Parse a file once; None when the revision lacks it."""
+        if path not in self.pages:
+            source = self.read(path)
+            self.pages[path] = None if source is None else parse_page(path, source)
+        return self.pages[path]
 
     def exists(self, path: str) -> bool:
+        if self.texts.get(path) is not None:
+            return True
         if self.revision == WORKTREE:
             return self.worktree_path(path) is not None
-        return self.entry(path) is not None
+        return path in self.listing()
 
     def worktree_path(self, path: str) -> Path | None:
         """Return the file only if every part of path matches its spelling on disk.
@@ -343,7 +389,11 @@ class Tree:
         """
         current = self.repo
         for part in path.split("/"):
-            if not current.is_dir() or part not in os.listdir(current):
+            if current not in self.names:
+                self.names[current] = (
+                    set(os.listdir(current)) if current.is_dir() else set()
+                )
+            if part not in self.names[current]:
                 return None
             current = current / part
         return current
@@ -358,18 +408,14 @@ class Tree:
                 for p in base.rglob("*")
                 if p.suffix in {".md", ".rst"} and "_build" not in p.parts
             )
-        listing = self.run_git(
-            "ls-tree",
-            "-r",
-            "-z",
-            "--name-only",
-            "--full-tree",
-            self.commit,
-            "--",
-            root,
-            error=f"cannot list {root} at {self.revision}",
+        prefix = "" if root == "." else f"{root}/"
+        return sorted(
+            path
+            for path, kind in self.listing().items()
+            if kind == "blob"
+            and path.startswith(prefix)
+            and path.endswith((".md", ".rst"))
         )
-        return sorted(p for p in listing.split("\0") if p.endswith((".md", ".rst")))
 
 
 @dataclass
@@ -851,7 +897,9 @@ def inbound_fragments(
         rf"(?<![\w-]){re.escape(stem)}\.(?:md|html)#([A-Za-z0-9_.:-]+)"
     )
     found: dict[str, list[str]] = {}
-    for document in tree.documents(docs_root):
+    documents = tree.documents(docs_root)
+    tree.read_many(documents)
+    for document in documents:
         if document == page_path:
             continue
         text = tree.read(document) or ""
