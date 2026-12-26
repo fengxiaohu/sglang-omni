@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import importlib.util
+import itertools
+import os
+import random
 import subprocess
 import sys
 import time
@@ -218,7 +221,9 @@ def test_compare_fences_rejects_a_split_that_reorders_or_drops_lines() -> None:
         "```bash\na\n```\n\n```bash\nb\n```\n",
     ):
         report = checker.Report()
-        checker.compare_fences([base], [checker.parse_page("p.md", head_source)], report)
+        checker.compare_fences(
+            [base], [checker.parse_page("p.md", head_source)], report
+        )
         assert not any("split" in w for w in report.warnings), head_source
 
 
@@ -738,3 +743,603 @@ def test_a_file_that_is_not_utf8_does_not_crash(repo: Path) -> None:
         "docs",
     )
     assert report.failures == []
+
+
+# Duplicate block occurrences
+
+SERVE = "sgl-omni serve \\\n  --model-path demo/asr \\\n  --port 8000"
+READY = "wget -qO- 127.0.0.1:9000/ready"
+FETCH = "hf download demo/asr"
+HEALTH = "curl http://localhost:8000/health"
+MODELS = "curl -s localhost:8000/v1/models"
+SERVE_LABEL = "(bash): sgl-omni serve \\"
+SERVE_HALVES = ["sgl-omni serve \\\n  --model-path demo/asr \\", "  --port 8000"]
+
+
+def bash_page(path: str, *bodies: str) -> checker.Page:
+    return checker.Page(path, fences=[("bash", body) for body in bodies])
+
+
+def fences_report(base: list[checker.Page], head: list[checker.Page]) -> checker.Report:
+    report = checker.Report()
+    checker.compare_fences(base, head, report)
+    return report
+
+
+def quiet(report: checker.Report) -> bool:
+    return not (report.failures or report.warnings or report.notes)
+
+
+def assert_serve_replaced(report: checker.Report, new: str) -> None:
+    assert report.warnings == [] and report.notes == [], report
+    assert len(report.failures) == 1, report.failures
+    assert report.failures[0].startswith(
+        f"fenced block replaced in place {SERVE_LABEL}"
+    )
+    assert f"+{new}" in report.failures[0]
+
+
+def with_copy(layout: list[str], copy: int, new: str | None) -> list[str]:
+    """Replace, or with None delete, one copy of SERVE in a layout."""
+    index = [i for i, body in enumerate(layout) if body == SERVE][copy]
+    return layout[:index] + ([new] if new is not None else []) + layout[index + 1 :]
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        [SERVE, SERVE],
+        [FETCH, SERVE, SERVE, HEALTH],
+        [FETCH, SERVE, HEALTH, SERVE, MODELS],
+    ],
+)
+@pytest.mark.parametrize("copy", [0, 1])
+def test_replacing_either_copy_of_a_repeated_command_fails(
+    layout: list[str], copy: int
+) -> None:
+    head = with_copy(layout, copy, READY)
+    report = fences_report([bash_page("p.md", *layout)], [bash_page("p.md", *head)])
+    assert_serve_replaced(report, READY)
+
+
+@pytest.mark.parametrize(
+    "layout", [[SERVE, SERVE, SERVE], [SERVE, HEALTH, SERVE, HEALTH, SERVE]]
+)
+@pytest.mark.parametrize("copy", [0, 1, 2])
+def test_replacing_any_of_three_copies_fails(layout: list[str], copy: int) -> None:
+    head = with_copy(layout, copy, READY)
+    report = fences_report([bash_page("p.md", *layout)], [bash_page("p.md", *head)])
+    assert_serve_replaced(report, READY)
+
+
+@pytest.mark.parametrize("copy", [0, 1])
+def test_copies_with_different_neighbours_are_told_apart(copy: int) -> None:
+    layout = [FETCH, SERVE, HEALTH, MODELS, SERVE, "sgl-omni stop"]
+    # New blocks ahead of both copies shift every position and ordinal.
+    extra = ["nvidia-smi", "uv pip install sglang-omni", "export HF_HOME=/data"]
+    head = extra + with_copy(layout, copy, READY)
+    report = fences_report([bash_page("p.md", *layout)], [bash_page("p.md", *head)])
+    assert len(report.failures) == 1 and report.warnings == []
+    assert report.failures[0].startswith(
+        f"fenced block replaced in place {SERVE_LABEL}"
+    )
+    assert report.notes == [f"fenced block added: {body}" for body in extra]
+
+
+def test_a_repeated_command_moved_to_another_section_passes() -> None:
+    base = bash_page("p.md", FETCH, SERVE, HEALTH, SERVE, MODELS)
+    for head in (
+        [FETCH, HEALTH, SERVE, MODELS, SERVE],
+        [SERVE, FETCH, HEALTH, MODELS, SERVE],
+        [FETCH, SERVE, SERVE, HEALTH, MODELS],
+    ):
+        assert quiet(fences_report([base], [bash_page("p.md", *head)])), head
+
+
+def test_a_repeated_command_moved_to_a_subpage_passes() -> None:
+    base = bash_page("p.md", FETCH, SERVE, HEALTH, SERVE)
+    for page, sub in (
+        ([FETCH, HEALTH, SERVE], [SERVE]),
+        ([FETCH, SERVE, HEALTH], [SERVE]),
+        ([FETCH, HEALTH], [SERVE, SERVE]),
+    ):
+        head = [bash_page("p.md", *page), bash_page("p/sub.md", *sub)]
+        assert quiet(fences_report([base], head)), (page, sub)
+        assert quiet(fences_report([base], head[::-1])), (page, sub)
+    # A subpage that existed at the base is aligned with its head copy too.
+    old_sub = bash_page("p/sub.md", MODELS)
+    head = [
+        bash_page("p.md", FETCH, HEALTH, SERVE),
+        bash_page("p/sub.md", SERVE, MODELS),
+    ]
+    assert quiet(fences_report([base, old_sub], head))
+
+
+@pytest.mark.parametrize("layout", [[SERVE, SERVE], [FETCH, SERVE, HEALTH, SERVE]])
+@pytest.mark.parametrize("copy", [0, 1])
+def test_a_removed_copy_of_a_repeated_command_is_a_warning(
+    layout: list[str], copy: int
+) -> None:
+    head = with_copy(layout, copy, None)
+    report = fences_report([bash_page("p.md", *layout)], [bash_page("p.md", *head)])
+    assert report.failures == [] and report.notes == []
+    assert report.warnings == [f"fenced block removed {SERVE_LABEL}"]
+
+
+def test_reordering_repeated_commands_passes() -> None:
+    layout = [SERVE, HEALTH, SERVE, MODELS]
+    base = bash_page("p.md", *layout)
+    for order in itertools.permutations(layout):
+        assert quiet(fences_report([base], [bash_page("p.md", *order)])), order
+
+
+@pytest.mark.parametrize("copy", [0, 1])
+def test_splitting_one_copy_of_a_repeated_command_is_a_warning(copy: int) -> None:
+    layout = [SERVE, HEALTH, SERVE]
+    index = [0, 2][copy]
+    head = layout[:index] + SERVE_HALVES + layout[index + 1 :]
+    report = fences_report([bash_page("p.md", *layout)], [bash_page("p.md", *head)])
+    assert report.failures == [] and report.notes == []
+    assert report.warnings == [
+        f"fenced block split into 2 blocks, every line kept in order {SERVE_LABEL}"
+    ]
+
+
+def test_a_merge_must_keep_every_repeated_line() -> None:
+    first = "export MODEL=demo/asr\necho ready"
+    second = "echo ready\nsgl-omni serve --model-path $MODEL"
+    base = bash_page("p.md", HEALTH, first, second, MODELS)
+    merged = bash_page("p.md", HEALTH, f"{first}\n{second}", MODELS)
+    report = fences_report([base], [merged])
+    assert report.failures == [] and report.notes == []
+    assert report.warnings == [
+        "2 fenced blocks merged into one, every line kept in order (bash):"
+        " export MODEL=demo/asr"
+    ]
+    dropped = "export MODEL=demo/asr\necho ready\nsgl-omni serve --model-path $MODEL"
+    report = fences_report([base], [bash_page("p.md", HEALTH, dropped, MODELS)])
+    assert report.failures and not any("merged" in w for w in report.warnings)
+    # Two copies of one command merged into one block keep both copies.
+    report = fences_report(
+        [bash_page("p.md", SERVE, SERVE)], [bash_page("p.md", f"{SERVE}\n{SERVE}")]
+    )
+    assert report.failures == [] and report.notes == []
+    assert report.warnings == [
+        f"2 fenced blocks merged into one, every line kept in order {SERVE_LABEL}"
+    ]
+
+
+def test_a_block_between_unchanged_copies_is_compared() -> None:
+    base = bash_page("p.md", SERVE, HEALTH, SERVE)
+    changed = bash_page("p.md", SERVE, HEALTH.replace("8000", "8001"), SERVE)
+    report = fences_report([base], [changed])
+    assert report.warnings == [] and report.notes == []
+    assert len(report.failures) == 1
+    assert report.failures[0].startswith(f"fenced block changed (bash): {HEALTH}")
+    inserted = bash_page("p.md", SERVE, HEALTH, MODELS, SERVE)
+    report = fences_report([base], [inserted])
+    assert report.failures == [] and report.warnings == []
+    assert report.notes == [f"fenced block added: {MODELS}"]
+    # A changed copy added between two kept copies is an addition, not a change.
+    variant = SERVE.replace("8000", "8001")
+    report = fences_report(
+        [bash_page("p.md", SERVE, SERVE)], [bash_page("p.md", SERVE, variant, SERVE)]
+    )
+    assert report.failures == [] and report.warnings == []
+    assert report.notes == ["fenced block added: sgl-omni serve \\"]
+
+
+def test_a_moved_copy_beside_a_replaced_copy() -> None:
+    # The first copy was replaced in place and the second moved to the end.
+    base = bash_page("p.md", FETCH, SERVE, HEALTH, SERVE, MODELS)
+    head = bash_page("p.md", FETCH, READY, HEALTH, MODELS, SERVE)
+    assert_serve_replaced(fences_report([base], [head]), READY)
+    # The moved copy may also be split or gain a blank line on its way.
+    head = bash_page("p.md", FETCH, READY, HEALTH, MODELS, *SERVE_HALVES)
+    report = fences_report([base], [head])
+    assert len(report.failures) == 1 and report.notes == []
+    assert report.failures[0].startswith(
+        f"fenced block replaced in place {SERVE_LABEL}"
+    )
+    assert report.warnings == [
+        f"fenced block split into 2 blocks, every line kept in order {SERVE_LABEL}"
+    ]
+    spaced = SERVE.replace("\n", "\n\n", 1)
+    head = bash_page("p.md", FETCH, READY, HEALTH, MODELS, spaced)
+    report = fences_report([base], [head])
+    assert len(report.failures) == 1 and report.warnings == []
+    assert report.failures[0].startswith(
+        f"fenced block replaced in place {SERVE_LABEL}"
+    )
+    assert report.notes == [f"fenced block changed only in blank lines {SERVE_LABEL}"]
+    # Here a copy may have moved and the other been replaced, or a copy been
+    # deleted and a block added: no new block sits where a removed one did, so
+    # the removal is a warning to confirm and the addition a note.
+    base = bash_page("p.md", SERVE, HEALTH, SERVE)
+    head = bash_page("p.md", HEALTH, SERVE, READY)
+    report = fences_report([base], [head])
+    assert report.failures == []
+    assert report.warnings == [f"fenced block removed {SERVE_LABEL}"]
+    assert report.notes == [f"fenced block added: {READY}"]
+
+
+def test_a_replaced_copy_is_found_among_other_changes() -> None:
+    # Both neighbours changed too, so only the best alignment of the copies
+    # leaves the replaced one facing its replacement.
+    base = bash_page("p.md", HEALTH, SERVE, SERVE, MODELS)
+    head = bash_page("p.md", "nvidia-smi", SERVE, READY, "uv pip install sglang-omni")
+    report = fences_report([base], [head])
+    assert report.warnings == [] and report.notes == []
+    assert [failure.split("\n")[0] for failure in report.failures] == [
+        f"fenced block replaced in place (bash): {HEALTH}",
+        f"fenced block replaced in place {SERVE_LABEL}",
+        f"fenced block replaced in place (bash): {MODELS}",
+    ]
+    # A block of another language added beside the copies does not count as
+    # the replacement of the bash copy.
+    base = bash_page("p.md", SERVE, SERVE)
+    head = checker.Page(
+        "p.md", fences=[("bash", READY), ("bash", SERVE), ("json", '{"text": "..."}')]
+    )
+    report = fences_report([base], [head])
+    assert report.warnings == [] and report.notes == [
+        'fenced block added: {"text": "..."}'
+    ]
+    assert len(report.failures) == 1
+    assert report.failures[0].startswith(
+        f"fenced block replaced in place {SERVE_LABEL}"
+    )
+
+
+def test_a_removal_and_an_addition_on_different_pages_are_not_a_replacement() -> None:
+    base = [bash_page("p.md", FETCH, SERVE), bash_page("p/s.md", HEALTH)]
+    head = [bash_page("p.md", SERVE), bash_page("p/s.md", READY, HEALTH)]
+    report = fences_report(base, head)
+    assert report.failures == []
+    assert report.warnings == [f"fenced block removed (bash): {FETCH}"]
+    assert report.notes == [f"fenced block added: {READY}"]
+
+
+@pytest.mark.parametrize("layout", [[FETCH, SERVE], [SERVE, FETCH]])
+def test_a_block_replaced_by_a_copy_of_its_neighbour_fails(layout: list[str]) -> None:
+    head = [SERVE, SERVE]
+    report = fences_report([bash_page("p.md", *layout)], [bash_page("p.md", *head)])
+    assert report.warnings == [] and report.notes == []
+    assert len(report.failures) == 1
+    assert report.failures[0].startswith(
+        f"fenced block replaced in place (bash): {FETCH}"
+    )
+    assert "+sgl-omni serve" in report.failures[0]
+
+
+@pytest.mark.parametrize("copy", [0, 1])
+@pytest.mark.parametrize("new", ["ls", "echo " + "x" * 200])
+def test_a_copy_rewritten_beyond_recognition_fails(copy: int, new: str) -> None:
+    layout = [FETCH, SERVE, SERVE, HEALTH]
+    head = with_copy(layout, copy, new)
+    report = fences_report([bash_page("p.md", *layout)], [bash_page("p.md", *head)])
+    assert_serve_replaced(report, new)
+
+
+def test_diagnostics_are_the_same_on_every_run() -> None:
+    base = [
+        bash_page("p.md", FETCH, SERVE, HEALTH, SERVE, MODELS, SERVE),
+        bash_page("p/sub.md", HEALTH, SERVE),
+    ]
+    head = [
+        bash_page("p.md", SERVE, READY, HEALTH, "ls", MODELS),
+        bash_page("p/sub.md", SERVE, SERVE.replace("8000", "8001"), FETCH),
+    ]
+    first = fences_report(base, head)
+    assert first.failures and first.warnings
+    assert all(fences_report(base, head) == first for _ in range(3))
+
+
+QWEN_LAYOUT = """# Demo ASR
+
+## Installation
+
+```bash
+hf download demo/asr
+```
+
+## Server Configuration
+
+Start the default server:
+
+```bash
+{first}
+```
+
+Async decode is enabled by default.
+
+```bash
+{second}
+```
+
+For a single consumer GPU:
+
+```bash
+sgl-omni serve --config consumer.yaml
+```
+
+## Request Parameters
+
+```bash
+curl -s localhost:8000/v1/models
+```
+
+## Tuning
+{tuning}"""
+
+
+def test_end_to_end_fails_when_either_copy_of_a_launch_command_is_replaced(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    page = repo / "docs" / "cookbook" / "demo.md"
+    page.write_text(
+        QWEN_LAYOUT.format(first=SERVE, second=SERVE, tuning=""), encoding="utf-8"
+    )
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "two launch blocks")
+    argv = ["HEAD", checker.WORKTREE, "docs/cookbook/demo.md", "--repo", str(repo)]
+    for first, second in ((READY, SERVE), (SERVE, READY)):
+        source = QWEN_LAYOUT.format(first=first, second=second, tuning="")
+        page.write_text(source, encoding="utf-8")
+        assert checker.main(argv) == 1
+        out = capsys.readouterr().out
+        assert f"FAIL: fenced block replaced in place {SERVE_LABEL}" in out
+        assert f"+{READY}" in out
+    # The output does not depend on the interpreter's string hashing.
+    run = subprocess.run(
+        [sys.executable, str(SCRIPT), *argv],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONHASHSEED": "1"},
+    )
+    assert run.returncode == 1 and run.stdout == out
+    # Moving the second copy to another section is not a change.
+    moved = QWEN_LAYOUT.format(
+        first=SERVE, second=HEALTH, tuning=f"\n```bash\n{SERVE}\n```\n"
+    )
+    page.write_text(moved, encoding="utf-8")
+    assert checker.main(argv) == 0
+    out = capsys.readouterr().out
+    assert "FAIL" not in out and "WARN" not in out
+
+
+# Property tests over small block sequences, checked against expectations that
+# do not depend on how the checker pairs blocks.
+
+ALPHABET = (SERVE, HEALTH, FETCH)
+SMALL_SEQUENCES = [
+    list(sequence)
+    for length in range(1, 5)
+    for sequence in itertools.product(ALPHABET, repeat=length)
+]
+# Longer sequences hold the periodic repeats, such as A B A B A B, that fool a
+# greedy longest-match alignment.
+SEQUENCE_RNG = random.Random(2)
+SEQUENCES = (
+    SMALL_SEQUENCES
+    + [
+        [SEQUENCE_RNG.choice(ALPHABET) for _ in range(SEQUENCE_RNG.randrange(5, 9))]
+        for _ in range(60)
+    ]
+    + [[SERVE, HEALTH] * 3, [SERVE, SERVE, HEALTH] * 2]
+)
+
+
+def test_property_any_rearrangement_of_the_same_blocks_is_quiet() -> None:
+    rng = random.Random(1)
+    for sequence in SMALL_SEQUENCES:
+        base = bash_page("p.md", *sequence)
+        for order in dict.fromkeys(itertools.permutations(sequence)):
+            assert quiet(fences_report([base], [bash_page("p.md", *order)])), order
+            # The same blocks spread over the page and a new or existing subpage.
+            cut, old_cut = rng.randrange(len(order) + 1), rng.randrange(len(order) + 1)
+            head = [bash_page("p.md", *order[:cut]), bash_page("p/s.md", *order[cut:])]
+            assert quiet(fences_report([base], head)), (order, cut)
+            old = [
+                bash_page("p.md", *sequence[:old_cut]),
+                bash_page("p/s.md", *sequence[old_cut:]),
+            ]
+            assert quiet(fences_report(old, head[::-1])), (order, cut, old_cut)
+
+
+def test_property_replacing_any_one_occurrence_fails_once() -> None:
+    subpage = ("p/s.md", [bash_page("p.md", MODELS)])
+    for sequence in SEQUENCES:
+        for index in range(len(sequence)):
+            label = f"(bash): {checker.first_line(sequence[index])}"
+            # A long and a short replacement, on the page and on an existing subpage.
+            for new, (path, others) in ((READY, ("p.md", [])), ("ls", subpage)):
+                head = sequence[:index] + [new] + sequence[index + 1 :]
+                report = fences_report(
+                    [*others, bash_page(path, *sequence)],
+                    [*others, bash_page(path, *head)],
+                )
+                assert report.warnings == [] and report.notes == [], (head, report)
+                assert len(report.failures) == 1, (head, report)
+                failure = report.failures[0]
+                assert failure.startswith(
+                    (
+                        f"fenced block replaced in place {label}",
+                        f"fenced block changed {label}",
+                    )
+                ), (head, failure)
+                assert f"+{new}" in failure
+
+
+def test_property_deleting_any_one_occurrence_is_one_warning() -> None:
+    for sequence in SEQUENCES:
+        for index in range(len(sequence)):
+            head = sequence[:index] + sequence[index + 1 :]
+            report = fences_report(
+                [bash_page("p.md", *sequence)], [bash_page("p.md", *head)]
+            )
+            label = f"(bash): {checker.first_line(sequence[index])}"
+            assert report.failures == [] and report.notes == [], (head, report)
+            assert report.warnings == [f"fenced block removed {label}"], head
+
+
+def test_property_inserting_a_block_anywhere_is_one_note() -> None:
+    for sequence in SMALL_SEQUENCES:
+        for index in range(len(sequence) + 1):
+            head = sequence[:index] + [MODELS] + sequence[index:]
+            report = fences_report(
+                [bash_page("p.md", *sequence)], [bash_page("p.md", *head)]
+            )
+            assert report.failures == [] and report.warnings == [], head
+            assert report.notes == [f"fenced block added: {MODELS}"], head
+
+
+def test_property_a_blank_line_change_in_any_occurrence_is_one_note() -> None:
+    for sequence in SMALL_SEQUENCES:
+        for index in range(len(sequence)):
+            spaced = sequence[index].replace("\n", "\n\n", 1)
+            spaced = spaced if spaced != sequence[index] else "\n" + spaced
+            head = sequence[:index] + [spaced] + sequence[index + 1 :]
+            report = fences_report(
+                [bash_page("p.md", *sequence)], [bash_page("p.md", *head)]
+            )
+            label = f"(bash): {checker.first_line(sequence[index])}"
+            assert report.failures == [] and report.warnings == [], head
+            assert report.notes == [
+                f"fenced block changed only in blank lines {label}"
+            ], head
+
+
+def test_property_random_edits_give_the_same_diagnostics_every_run() -> None:
+    for seed in range(200):
+        rng = random.Random(seed)
+        pool = [*ALPHABET, READY, MODELS]
+        base = [rng.choice(pool) for _ in range(rng.randrange(1, 8))]
+        head = list(base)
+        for _ in range(rng.randrange(1, 4)):
+            spot = rng.randrange(len(head) + 1)
+            edit = rng.choice(("replace", "delete", "insert", "move"))
+            if edit == "insert" or not head:
+                head.insert(spot, rng.choice([*pool, "ls"]))
+            elif edit == "replace":
+                head[min(spot, len(head) - 1)] = rng.choice([*pool, "ls"])
+            elif edit == "delete":
+                del head[min(spot, len(head) - 1)]
+            else:
+                head.insert(spot, head.pop(rng.randrange(len(head))))
+        cut = rng.randrange(len(head) + 1)
+        pages = [bash_page("p.md", *head[:cut]), bash_page("p/s.md", *head[cut:])]
+        first = fences_report([bash_page("p.md", *base)], pages)
+        assert fences_report([bash_page("p.md", *base)], pages) == first, seed
+
+
+SPLIT_LINES = [
+    FETCH,
+    "sgl-omni serve demo/asr",
+    "echo ok",
+    "echo ok",
+    "curl localhost:8000/health",
+]
+
+
+def cuts(lines: list[str]) -> list[list[list[str]]]:
+    """Every way to cut lines into two or more pieces, each in order."""
+    found = []
+    for mask in range(1, 2 ** (len(lines) - 1)):
+        pieces, start = [], 0
+        for index in range(1, len(lines)):
+            if mask >> (index - 1) & 1:
+                pieces.append(lines[start:index])
+                start = index
+        found.append([*pieces, lines[start:]])
+    return found
+
+
+def without_line(pieces: list[list[str]], line: int) -> list[list[str]]:
+    """Drop the line at one index of the joined pieces, and any piece left empty."""
+    kept, start = [], 0
+    for piece in pieces:
+        rest = [text for at, text in enumerate(piece, start) if at != line]
+        start += len(piece)
+        if rest:
+            kept.append(rest)
+    return kept
+
+
+def test_property_a_split_or_merge_keeps_every_line_once_in_order() -> None:
+    whole = "\n".join(SPLIT_LINES)
+    label = f"(bash): {FETCH}"
+    for pieces in cuts(SPLIT_LINES):
+        bodies = ["\n".join(piece) for piece in pieces]
+        split = fences_report(
+            [bash_page("p.md", MODELS, whole, "sgl-omni stop")],
+            [bash_page("p.md", MODELS, *bodies, "sgl-omni stop")],
+        )
+        assert split.failures == [] and split.notes == [], pieces
+        assert split.warnings == [
+            f"fenced block split into {len(pieces)} blocks, every line kept in order"
+            f" {label}"
+        ]
+        merge = fences_report(
+            [bash_page("p.md", MODELS, *bodies, "sgl-omni stop")],
+            [bash_page("p.md", MODELS, whole, "sgl-omni stop")],
+        )
+        assert merge.failures == [] and merge.notes == [], pieces
+        assert merge.warnings == [
+            f"{len(pieces)} fenced blocks merged into one, every line kept in order"
+            f" {label}"
+        ]
+        for line in range(len(SPLIT_LINES)):
+            # A split that loses a line is a changed block.
+            shorter = ["\n".join(piece) for piece in without_line(pieces, line)]
+            report = fences_report(
+                [bash_page("p.md", MODELS, whole, "sgl-omni stop")],
+                [bash_page("p.md", MODELS, *shorter, "sgl-omni stop")],
+            )
+            assert report.failures, (pieces, line)
+            assert not any("split" in w for w in report.warnings), (pieces, line)
+            # A merge that loses a line fails, or the lost line was a whole block
+            # whose removal is a warning; it is never only a merge.
+            merged = "\n".join(t for at, t in enumerate(SPLIT_LINES) if at != line)
+            report = fences_report(
+                [bash_page("p.md", MODELS, *bodies, "sgl-omni stop")],
+                [bash_page("p.md", MODELS, merged, "sgl-omni stop")],
+            )
+            removed = [
+                w for w in report.warnings if w.startswith("fenced block removed")
+            ]
+            assert report.failures or removed, (pieces, line)
+        for k in range(len(pieces) - 1):
+            if pieces[k] + pieces[k + 1] == pieces[k + 1] + pieces[k]:
+                continue
+            # Pieces on one page that swap places reorder lines.
+            swapped = bodies[:k] + [bodies[k + 1], bodies[k]] + bodies[k + 2 :]
+            report = fences_report(
+                [bash_page("p.md", MODELS, whole, "sgl-omni stop")],
+                [bash_page("p.md", MODELS, *swapped, "sgl-omni stop")],
+            )
+            assert report.failures, (pieces, k)
+            assert not any("split" in w for w in report.warnings), (pieces, k)
+
+
+def test_property_a_split_may_span_the_page_and_a_subpage_in_any_order() -> None:
+    lines = SPLIT_LINES[:2] + SPLIT_LINES[3:]
+    whole = "\n".join(lines)
+    for pieces in cuts(lines):
+        bodies = ["\n".join(piece) for piece in pieces]
+        for owners in itertools.product((0, 1), repeat=len(bodies)):
+            on_page = [body for body, owner in zip(bodies, owners) if owner == 0]
+            on_sub = [body for body, owner in zip(bodies, owners) if owner == 1]
+            page = bash_page("p.md", MODELS, *on_page, "sgl-omni stop")
+            for old_sub, sub in (
+                ([], bash_page("p/s.md", *on_sub)),
+                ([bash_page("p/s.md", HEALTH)], bash_page("p/s.md", HEALTH, *on_sub)),
+            ):
+                base = [bash_page("p.md", MODELS, whole, "sgl-omni stop"), *old_sub]
+                for head in ([page, sub], [sub, page]):
+                    report = fences_report(base, head)
+                    assert report.failures == [] and report.notes == [], owners
+                    assert len(report.warnings) == 1, (owners, report.warnings)
+                    assert report.warnings[0].startswith(
+                        f"fenced block split into {len(pieces)} blocks"
+                    )

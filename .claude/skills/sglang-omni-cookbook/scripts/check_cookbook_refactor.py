@@ -67,6 +67,7 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 WORKTREE = "WORKTREE"
@@ -418,13 +419,17 @@ class Block:
     path: str
     position: int
 
-    @property
+    @cached_property
     def lines(self) -> list[str]:
         return command_lines(self.body)
 
     @property
     def label(self) -> str:
         return f"({self.info or 'no language'}): {first_line(self.body)}"
+
+
+# The gap between two kept blocks of a page that a removed or added block sits in.
+Gaps = dict[Block, tuple[str, int]]
 
 
 def page_blocks(pages: list[Page]) -> list[Block]:
@@ -450,42 +455,99 @@ def joined(pieces: list[Block]) -> str:
     return f"across {', '.join(paths)}, every line kept in order on each page"
 
 
+def kept_pairs(old: list[Block], new: list[Block]) -> list[tuple[int, int]]:
+    """Pair the most blocks of two pages that hold the same lines, in page order.
+
+    Among equal choices, leave the most blocks of one language facing each other
+    between the same kept blocks, so a replaced copy stays beside its replacement.
+    """
+    a = [tuple(block.lines) for block in old]
+    b = [tuple(block.lines) for block in new]
+    # A common start and end always belong to a best pairing.
+    start = end = 0
+    while start < min(len(a), len(b)) and a[start] == b[start]:
+        start += 1
+    while start + end < min(len(a), len(b)) and a[-1 - end] == b[-1 - end]:
+        end += 1
+    x, y = a[start : len(a) - end], b[start : len(b) - end]
+    x_info = [block.info for block in old[start : len(old) - end]]
+    y_info = [block.info for block in new[start : len(new) - end]]
+    # score[i][j] rates x[i:] against y[j:]; one kept block outweighs every facing pair.
+    weight = min(len(x), len(y)) + 1
+    score = [[0] * (len(y) + 1) for _ in range(len(x) + 1)]
+    for i in reversed(range(len(x))):
+        row, below = score[i], score[i + 1]
+        for j in reversed(range(len(y))):
+            if x[i] == y[j]:
+                step = below[j + 1] + weight
+            else:
+                step = below[j + 1] + (x_info[i] == y_info[j])
+            row[j] = max(step, below[j], row[j + 1])
+    pairs = [(k, k) for k in range(start)]
+    i = j = 0
+    while i < len(x) and j < len(y):
+        if x[i] == y[j] and score[i][j] == score[i + 1][j + 1] + weight:
+            pairs.append((start + i, start + j))
+            i, j = i + 1, j + 1
+        elif score[i][j] == score[i + 1][j]:
+            i += 1
+        elif score[i][j] == score[i][j + 1]:
+            j += 1
+        else:
+            i, j = i + 1, j + 1
+    pairs.extend((len(a) - end + k, len(b) - end + k) for k in range(end))
+    return pairs
+
+
+def align_pages(
+    base_pages: list[Page], head_pages: list[Page]
+) -> tuple[list[tuple[Block, Block]], Gaps, Gaps]:
+    """Pair the blocks each base page kept in place on the head page of that path.
+
+    Also map every other block of those pages to the gap between kept blocks it sits in.
+    """
+    heads = {page.path: page for page in head_pages}
+    kept: list[tuple[Block, Block]] = []
+    old_gap: Gaps = {}
+    new_gap: Gaps = {}
+    for page in base_pages:
+        if page.path not in heads:
+            continue
+        old, new = page_blocks([page]), page_blocks([heads[page.path]])
+        i = j = 0
+        pairs = [*kept_pairs(old, new), (len(old), len(new))]
+        for gap, (x, y) in enumerate(pairs):
+            old_gap.update((block, (page.path, gap)) for block in old[i:x])
+            new_gap.update((block, (page.path, gap)) for block in new[j:y])
+            if x < len(old):
+                kept.append((old[x], new[y]))
+            i, j = x + 1, y + 1
+    return kept, old_gap, new_gap
+
+
 def replaced_in_place(
-    base_pages: list[Page],
-    head_pages: list[Page],
     removed: list[Block],
     added: list[Block],
+    old_gap: Gaps,
+    new_gap: Gaps,
 ) -> list[tuple[Block, Block]]:
     """Pair removed and added blocks of one language between the same kept blocks of a page."""
     pairs: list[tuple[Block, Block]] = []
-    heads = {page.path: page for page in head_pages}
-    for page in base_pages:
-        head = heads.get(page.path)
-        if head is None:
-            continue
-        matcher = difflib.SequenceMatcher(
-            None,
-            [tuple(command_lines(body)) for _, body in page.fences],
-            [tuple(command_lines(body)) for _, body in head.fences],
-            autojunk=False,
-        )
-        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-            if tag != "replace":
-                continue
-            new = [b for b in added if b.path == head.path and j1 <= b.position < j2]
-            for block in removed:
-                if block.path != page.path or not i1 <= block.position < i2:
-                    continue
-                same_info = [b for b in new if b.info == block.info]
-                if same_info:
-                    other = max(
-                        same_info,
-                        key=lambda b: difflib.SequenceMatcher(
-                            None, block.body, b.body
-                        ).ratio(),
-                    )
-                    new.remove(other)
-                    pairs.append((block, other))
+    free = list(added)
+    for block in removed:
+        place = old_gap.get(block)
+        same_place = [
+            b
+            for b in free
+            if place and new_gap.get(b) == place and b.info == block.info
+        ]
+        if same_place:
+            other = max(
+                same_place,
+                key=lambda b: difflib.SequenceMatcher(None, block.body, b.body).ratio(),
+            )
+            free.remove(other)
+            pairs.append((block, other))
     return pairs
 
 
@@ -493,21 +555,31 @@ def compare_fences(
     base_pages: list[Page], head_pages: list[Page], report: Report
 ) -> None:
     """Compare the blocks of the named pages that exist at the base with the head pages."""
-    added = page_blocks(head_pages)
-    removed: list[Block] = []
-    for block in page_blocks(base_pages):
+    kept, old_gap, new_gap = align_pages(base_pages, head_pages)
+    for block, other in kept:
+        if block.body != other.body:
+            report.note(f"fenced block changed only in blank lines {block.label}")
+    stayed = {block for block, _ in kept}
+    matched = {other for _, other in kept}
+    added = [block for block in page_blocks(head_pages) if block not in matched]
+    removed = [block for block in page_blocks(base_pages) if block not in stayed]
+    # A block that left its place may have moved, so it is matched to the same
+    # block anywhere. Copies whose place a new block took are tried last: when
+    # one copy moved and another was replaced, the replaced one is left over.
+    places = {(new_gap[b], b.info) for b in added if b in new_gap}
+    order = sorted(removed, key=lambda b: (old_gap.get(b), b.info) in places)
+    for block in order:
         same = next((i for i, b in enumerate(added) if b.body == block.body), None)
-        if same is None:
-            removed.append(block)
-        else:
+        if same is not None:
+            removed.remove(block)
             del added[same]
-    for block in list(removed):
+    for block in [b for b in order if b in removed]:
         same = next((i for i, b in enumerate(added) if b.lines == block.lines), None)
         if same is not None:
             removed.remove(block)
             del added[same]
             report.note(f"fenced block changed only in blank lines {block.label}")
-    for block in list(removed):
+    for block in [b for b in order if b in removed]:
         parts = tiling(block.lines, [b.lines for b in added], [b.path for b in added])
         if parts:
             pieces = [added[i] for i in parts]
@@ -548,7 +620,7 @@ def compare_fences(
         else:
             unpaired.append(block)
     # A block rewritten too far to look similar still sits where the old one did.
-    for block, other in replaced_in_place(base_pages, head_pages, unpaired, added):
+    for block, other in replaced_in_place(unpaired, added, old_gap, new_gap):
         unpaired.remove(block)
         added.remove(other)
         report.fail(
