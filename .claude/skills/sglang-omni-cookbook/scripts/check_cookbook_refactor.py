@@ -16,23 +16,23 @@ blocks and rows found there count as kept rather than removed:
 The script compares the base and head versions of every named page and reports:
 
 * fenced code blocks that changed (fail), were removed (warn) or were added
-  (info). A block split into several blocks, or several blocks merged into
-  one, is a warning only when the new blocks hold every line of the old ones
-  exactly once and in the same order on each page; a block that gained, lost
-  or reordered a line is a changed block. Each page is first aligned with its
-  head version, so each copy of a repeated command keeps its own place; only
-  blocks that left their place are matched elsewhere, as moves. A removed
-  block whose place between kept blocks holds a new block of the same
-  language was replaced (fail), however little of it is left. A block that
-  moved, elsewhere on the page or to another named page, while a new block of
-  the same language took its old place is a warning: the new block may
-  replace it (not for blocks merged into one, or a new block in another
-  language, which stay notes). When a copy left its place and no new block took it, the copy
-  is removed (warn), since a move and a replacement cannot be told apart
-  there. A block that changed only in blank lines is a note, except that a
-  blank line directly after a line ending in a backslash ends the command, so
-  adding or removing one is a change. A fence indented inside a list item is
-  compared without that indentation;
+  (info). A block split into several blocks, or several blocks merged into one,
+  is a warning only when the new blocks hold every line of the old ones exactly
+  once and in the same order on each page; a block that gained, lost or
+  reordered a line is a changed block. Each page is first aligned with its head
+  version, so each copy of a repeated command keeps its own place; only blocks
+  that left their place are matched elsewhere, as moves. A removed block whose
+  place between kept blocks holds a new block of the same language was replaced
+  (fail), however little of it is left. A block that moved, elsewhere on the
+  page or to another named page, while a new block of the same language took
+  its old place is a warning: the new block may replace it. When the moved
+  blocks were merged into one elsewhere, or the new block is in another
+  language, the new block is only a note. When a copy left its place and no new
+  block took it, the copy is removed (warn), since a move and a replacement
+  cannot be told apart there. A block that changed only in blank lines is a
+  note, except that a blank line directly after a line ending in a backslash
+  ends the command, so adding or removing one is a change. A fence indented
+  inside a list item is compared without that indentation;
 * table rows whose name matches but whose value cells changed (fail), rows
   whose description changed (warn) or changed only in spacing, markup or a
   trailing full stop (info), rows that disappeared (warn) and rows that
@@ -40,38 +40,37 @@ The script compares the base and head versions of every named page and reports:
   pipe after a backslash, also inside a code span, stays in its cell and
   compares as a plain pipe, outer pipes are optional, and a table needs a
   delimiter row as wide as its header. A cell past the header is compared by
-  its position. A row is named by its first Parameter, Option, Flag,
-  Argument, Name, Setting, Field, Environment variable or Factory arg column
-  wherever that column sits, and otherwise by its first cell; a row whose name
-  cell is empty belongs to the row above it. Names and value cells are
-  compared without code spans, emphasis or links. Cells are compared by
-  column title, so a reordered column still matches and swapped column titles
-  above the same cells are a change. Columns titled Description, Usage, Notes
-  or similar hold descriptions; every other column holds values, such as the
-  name, type or default;
+  its position. A row is named by its first Parameter, Option, Flag, Argument,
+  Name, Setting, Field, Environment variable or Factory arg column wherever
+  that column sits, and otherwise by its first cell; a row whose name cell is
+  empty belongs to the row above it. Names and value cells are compared without
+  code spans, emphasis or links. Cells are compared by column title, so a
+  reordered column still matches and swapped column titles above the same cells
+  are a change. Columns titled Description, Usage, Notes or similar hold
+  descriptions; every other column holds values, such as the name, type or
+  default;
 * table columns that a matched row lost (warn, once per table, with the values
-  that column held) or gained (info). A value column whose title changed in
-  the same position is renamed (warn, once per table), and its cells are
-  compared under the new title;
-* heading slugs, (label)= targets and explicit id anchors that a named page
-  no longer defines (warn), and among those the ones another document or the
-  page itself still links to (fail). A label directly above a heading with
-  the same slug is one anchor, and links may also use the docutils section id
-  Sphinx gives each heading, such as pip-uv for "pip / uv". Links are
-  inline links, with or without a title or angle brackets, reference
-  definitions, HTML href attributes and links inside directives whose body is
-  Markdown, such as note or tip; links in code fences do not count. Links are
-  resolved from the document that holds them, with ./, ../, a leading / for
-  the docs root, percent escapes and x.html for x.md, and are matched by the
-  full target path, never by file name. A label is global, so a label a named
-  page lost fails only when no head document defines it and a {ref} role
-  still uses it;
+  that column held) or gained (info). A value column whose title changed in the
+  same position is renamed (warn, once per table), and its cells are compared
+  under the new title;
+* heading slugs, (label)= targets and explicit id anchors that a named page no
+  longer defines as an anchor (warn), and among those the ones another document
+  or the page itself still links to (fail). A label directly above a heading
+  with the same slug is one anchor, and links may also use the docutils section
+  id Sphinx gives each heading, such as pip-uv for "pip / uv". Links are inline
+  links, with or without a title or angle brackets, reference definitions, HTML
+  href attributes and links inside directives whose body is Markdown, such as
+  note or tip; links in code fences do not count. Links are resolved from the
+  document that holds them, with ./, ../, a leading / for the docs root,
+  percent escapes and x.html for x.md, and are matched by the full target path,
+  never by file name. A label is global, so a label a named page lost fails
+  only when no head document defines it and a {ref} role still uses it;
 * blocks and rows of every named page that existed at the base are compared
   together, whichever page is new, so moving material between them is not a
   change and changing it on any of them is. Each new page gets a note;
 * on every named page, new or not, anchors defined twice and relative links
-  whose file or fragment does not resolve (fail). Each of these messages
-  names the page.
+  whose file or fragment does not resolve (fail). Each of these messages names
+  the page.
 
 Removed blocks and rows are warnings because a D8 refactor may delete a copy
 that a shared guide already owns. Confirm each one in the PR description.
@@ -89,12 +88,13 @@ Not checked: prose; a parameter renamed in its name cell, which shows as a
 removed row next to an added one; a block whose language changed and nothing
 else; fences indented four or more spaces and tables or fences inside block
 quotes; table body lines without a pipe, which the renderer still treats as
-rows; label uses other than {ref} roles on one line, such as {numref}, {any}
-or a link to #label; setext headings, emphasis or entities in heading titles,
-a -1 suffix that collides with another heading, and letters docutils
-transliterates in section ids; links written inside inline code, which count
-as links; and pages not named on the command line. Compare these in the
-rendered diff. Only the standard library and git are used.
+rows; label uses other than {ref} roles on one line, such as {numref}, {any} or
+a link to #label; reference definitions inside list items, with a title split
+over two lines, or directly after a paragraph line; setext headings, emphasis
+or entities in heading titles, a -1 suffix that collides with another heading,
+and letters docutils transliterates in section ids; links written inside inline
+code, which count as links; and pages not named on the command line. Compare
+these in the rendered diff. Only the standard library and git are used.
 """
 
 from __future__ import annotations
