@@ -171,7 +171,7 @@ def test_compare_fences_reports_changed_split_removed_and_added() -> None:
         "```bash\na\n```\n\n```bash\nb\n```\n\n```bash\nc --y\n```\n\n```json\n{}\n```\n",
     )
     report = checker.Report()
-    checker.compare_fences(base, [head], report)
+    checker.compare_fences([base], [head], report)
     assert any("changed" in f and "c --x" in f for f in report.failures)
     assert len(report.failures) == 1
     assert any(
@@ -190,7 +190,7 @@ def test_compare_fences_fails_on_a_line_inserted_into_one_block() -> None:
         "p.md", LAUNCH.replace("  --port", "  --tp-size 2 \\\n  --port")
     )
     report = checker.Report()
-    checker.compare_fences(base, [head], report)
+    checker.compare_fences([base], [head], report)
     assert len(report.failures) == 1
     assert "fenced block changed (bash)" in report.failures[0]
     assert "+  --tp-size 2 \\" in report.failures[0]
@@ -203,7 +203,7 @@ def test_compare_fences_accepts_a_merge_that_keeps_every_line_in_order() -> None
         "p.md", LAUNCH.replace("sgl-omni serve", "hf download x\n\nsgl-omni serve")
     )
     report = checker.Report()
-    checker.compare_fences(base, [head], report)
+    checker.compare_fences([base], [head], report)
     assert report.failures == [] and report.notes == []
     assert report.warnings == [
         "2 fenced blocks merged into one, every line kept in order (bash): hf download x"
@@ -218,7 +218,7 @@ def test_compare_fences_rejects_a_split_that_reorders_or_drops_lines() -> None:
         "```bash\na\n```\n\n```bash\nb\n```\n",
     ):
         report = checker.Report()
-        checker.compare_fences(base, [checker.parse_page("p.md", head_source)], report)
+        checker.compare_fences([base], [checker.parse_page("p.md", head_source)], report)
         assert not any("split" in w for w in report.warnings), head_source
 
 
@@ -226,7 +226,7 @@ def test_compare_fences_notes_a_change_in_blank_lines_only() -> None:
     base = checker.parse_page("p.md", "```bash\nhf download x\n\nsgl-omni serve\n```\n")
     head = checker.parse_page("p.md", "```bash\nhf download x\nsgl-omni serve\n```\n")
     report = checker.Report()
-    checker.compare_fences(base, [head], report)
+    checker.compare_fences([base], [head], report)
     assert report.failures == [] and report.warnings == []
     assert report.notes == [
         "fenced block changed only in blank lines (bash): hf download x"
@@ -238,7 +238,7 @@ def test_compare_fences_ignores_trailing_blank_lines_and_counts_subpages() -> No
     head = checker.parse_page("p.md", "```bash\nrun\n```\n")
     subpage = checker.parse_page("p/sub.md", "```bash\nmoved\n```\n")
     report = checker.Report()
-    checker.compare_fences(base, [head, subpage], report)
+    checker.compare_fences([base], [head, subpage], report)
     assert report.failures == [] and report.warnings == [] and report.notes == []
 
 
@@ -435,7 +435,7 @@ def test_compare_fences_accepts_a_split_whose_first_half_moved_to_a_subpage() ->
     page = checker.parse_page("p.md", "```bash\nsgl-omni serve x\n```\n")
     subpage = checker.parse_page("p/setup.md", "```bash\nhf download x\n```\n")
     report = checker.Report()
-    checker.compare_fences(base, [page, subpage], report)
+    checker.compare_fences([base], [page, subpage], report)
     assert report.failures == [] and report.notes == []
     assert report.warnings == [
         "fenced block split into 2 blocks, across p/setup.md, p.md, every line kept"
@@ -446,7 +446,7 @@ def test_compare_fences_accepts_a_split_whose_first_half_moved_to_a_subpage() ->
     page = checker.parse_page("p.md", "```bash\nb\n```\n")
     subpage = checker.parse_page("p/s.md", "```bash\nc\n```\n\n```bash\na\n```\n")
     report = checker.Report()
-    checker.compare_fences(base, [page, subpage], report)
+    checker.compare_fences([base], [page, subpage], report)
     assert not any("split" in warning for warning in report.warnings)
     assert len(report.failures) == 1
 
@@ -463,7 +463,7 @@ def test_compare_fences_fails_on_a_short_command_rewritten_in_place() -> None:
     )
     rewritten = SHORT_COMMANDS.format("wget -qO- 127.0.0.1:9000/ready")
     report = checker.Report()
-    checker.compare_fences(base, [checker.parse_page("p.md", rewritten)], report)
+    checker.compare_fences([base], [checker.parse_page("p.md", rewritten)], report)
     assert report.warnings == [] and report.notes == []
     assert len(report.failures) == 1
     assert report.failures[0].startswith(
@@ -473,7 +473,7 @@ def test_compare_fences_fails_on_a_short_command_rewritten_in_place() -> None:
     # A block deleted with nothing in its place is still a removal to confirm.
     deleted = SHORT_COMMANDS.replace("Check it:\n\n```bash\n{}\n```\n\n", "")
     report = checker.Report()
-    checker.compare_fences(base, [checker.parse_page("p.md", deleted)], report)
+    checker.compare_fences([base], [checker.parse_page("p.md", deleted)], report)
     assert report.failures == []
     assert report.warnings == [
         "fenced block removed (bash): curl http://localhost:8000/health"

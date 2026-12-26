@@ -490,12 +490,9 @@ def replaced_in_place(
 
 
 def compare_fences(
-    base: Page,
-    head_pages: list[Page],
-    report: Report,
-    base_subpages: list[Page] | None = None,
+    base_pages: list[Page], head_pages: list[Page], report: Report
 ) -> None:
-    base_pages = [base, *(base_subpages or [])]
+    """Compare the blocks of the named pages that exist at the base with the head pages."""
     added = page_blocks(head_pages)
     removed: list[Block] = []
     for block in page_blocks(base_pages):
@@ -884,7 +881,7 @@ def run(
         for old in old_pages:
             for key, rows in old.rows.items():
                 pooled.rows.setdefault(key, []).extend(rows)
-        compare_fences(base, head_pages, report, old_pages)
+        compare_fences([base, *old_pages], head_pages, report)
         compare_rows(pooled, head_pages, report)
         check_anchors(base, head, head_tree, docs_root, report)
     # Every head page is published, whether or not it existed at the base.
