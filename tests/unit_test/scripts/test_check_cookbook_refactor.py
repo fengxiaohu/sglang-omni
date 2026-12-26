@@ -2818,3 +2818,149 @@ def test_a_heading_link_with_bracketed_words_keeps_only_its_text() -> None:
     # The ids Sphinx renders for this heading.
     assert checker.slugify(title) == "2026-05-11--pr-428-feathiggs-tts-add-tts"
     assert checker.section_id(title) == "pr-428-feat-higgs-tts-add-tts"
+
+
+# Round 2b revisions and exit status
+
+
+def run_main(
+    argv: list[str], capsys: pytest.CaptureFixture[str]
+) -> tuple[int, str, str]:
+    status = checker.main(argv)
+    captured = capsys.readouterr()
+    return status, captured.out, captured.err
+
+
+def assert_stopped(result: tuple[int, str, str], reason: str) -> None:
+    """Exit 2, an ERROR line naming the reason, and no comparison output."""
+    status, out, err = result
+    assert status == 2, (out, err)
+    assert out == ""
+    assert err.startswith("ERROR: ") and reason in err, err
+    assert err.rstrip().endswith("nothing was compared"), err
+
+
+def test_a_listed_page_whose_object_git_cannot_read_stops_the_check(
+    links: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    oid = git(links, "rev-parse", f"HEAD:{SUB}")
+    loose = links / ".git" / "objects" / oid[:2] / oid[2:]
+    os.chmod(loose, 0o644)
+    loose.unlink()
+    write_files(links, {SUB: TUNING.replace("8000", "9000").replace("`30`", "`20`")})
+    argv = ["HEAD", "WORKTREE", "docs/model.md", SUB, "--repo", str(links)]
+    assert_stopped(run_main(argv, capsys), f"{SUB} is in HEAD but git cannot read")
+    # A page the base does not list is still a new page.
+    write_files(links, {"docs/new.md": NEW})
+    report = checker.run(links, "HEAD", checker.WORKTREE, "docs/new.md", [], "docs")
+    assert report.failures == [] and report.notes == [new_note("docs/new.md", False)]
+
+
+def test_a_partial_clone_without_the_page_objects_stops_the_check(
+    links: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    git(links, "config", "uploadpack.allowFilter", "true")
+    clone = tmp_path / "clone"
+    git(
+        tmp_path,
+        "clone",
+        "-q",
+        "--filter=blob:none",
+        "--no-checkout",
+        links.as_uri(),
+        str(clone),
+    )
+    monkeypatch.setenv("GIT_NO_LAZY_FETCH", "1")
+    argv = ["HEAD", "HEAD", "docs/model.md", SUB, "--repo", str(clone)]
+    assert_stopped(run_main(argv, capsys), "git cannot read its contents")
+
+
+def test_a_docs_root_absent_at_the_head_stops_the_check(
+    links: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for head in ("WORKTREE", "HEAD"):
+        for root in ("nodocs", "docs/model.md", "Docs"):
+            argv = [
+                "HEAD",
+                head,
+                "docs/model.md",
+                "--repo",
+                str(links),
+                "--docs-root",
+                root,
+            ]
+            assert_stopped(
+                run_main(argv, capsys),
+                f"the docs root {root} is not a directory at {head}",
+            )
+        argv = [
+            "HEAD",
+            head,
+            "docs/model.md",
+            "--repo",
+            str(links),
+            "--docs-root",
+            "./docs/",
+        ]
+        assert run_main(argv, capsys)[0] == 0
+
+
+def test_a_named_directory_is_an_input_error(
+    links: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for head in ("WORKTREE", "HEAD"):
+        for named in (["docs/model.md", "docs/model"], ["docs/model"]):
+            argv = ["HEAD", head, *named, "--repo", str(links)]
+            assert_stopped(run_main(argv, capsys), "docs/model is a directory at HEAD")
+    # A directory that only the working tree has is reported at the head.
+    (links / "docs" / "fresh").mkdir()
+    argv = ["HEAD", "WORKTREE", "docs/fresh", "--repo", str(links)]
+    assert_stopped(run_main(argv, capsys), "docs/fresh is a directory at WORKTREE")
+
+
+def test_git_missing_from_the_path_exits_2(
+    links: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("PATH", "")
+    argv = ["HEAD", "WORKTREE", "docs/model.md", SUB, "--repo", str(links)]
+    assert_stopped(run_main(argv, capsys), "cannot run git")
+
+
+def test_an_unreadable_working_tree_file_exits_2(
+    links: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    read_bytes = Path.read_bytes
+
+    def refuse(path: Path) -> bytes:
+        if path.name == "tuning.md":
+            raise PermissionError(13, "Permission denied", str(path))
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", refuse)
+    argv = ["HEAD", "WORKTREE", "docs/model.md", SUB, "--repo", str(links)]
+    assert_stopped(run_main(argv, capsys), "Permission denied")
+
+
+def test_only_a_page_absent_at_the_base_costs_one_more_git_call(
+    links: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_files(links, {"docs/new.md": NEW})
+    commit_all(links, "new page")
+    calls: list[list[str]] = []
+    real = subprocess.run
+
+    def counting(args: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        calls.append(args)
+        return real(args, **kwargs)
+
+    monkeypatch.setattr(checker.subprocess, "run", counting)
+    report = checker.run(links, "HEAD~1", "HEAD", "docs/model.md", [SUB], "docs")
+    assert report.failures == [] and len(calls) == 5, calls
+    calls.clear()
+    report = checker.run(links, "HEAD~1", "HEAD", "docs/new.md", [SUB], "docs")
+    assert report.notes == [new_note("docs/new.md").replace("at HEAD;", "at HEAD~1;")]
+    # The base lists its files once to tell an absent page from an unreadable one.
+    assert len(calls) == 6, calls

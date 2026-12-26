@@ -393,6 +393,10 @@ class GitError(RuntimeError):
     """A revision or file could not be read, so no comparison was made."""
 
 
+class InputError(RuntimeError):
+    """An argument names nothing that can be compared, so no comparison was made."""
+
+
 class Tree:
     """Read files from a git revision or from the working tree, each file once.
 
@@ -407,6 +411,7 @@ class Tree:
         self.texts: dict[str, str | None] = {}
         self.pages: dict[str, Page | None] = {}
         self.kinds: dict[str, str] | None = None
+        self.types: dict[str, str] = {}
         self.names: dict[Path, set[str]] = {}
         if revision != WORKTREE:
             self.commit = (
@@ -425,9 +430,12 @@ class Tree:
             )
 
     def git(self, *args: str, error: str, data: bytes | None = None) -> bytes:
-        result = subprocess.run(
-            ["git", "-C", str(self.repo), *args], input=data, capture_output=True
-        )
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(self.repo), *args], input=data, capture_output=True
+            )
+        except OSError as failure:
+            raise GitError(f"cannot run git: {failure}") from failure
         if result.returncode != 0:
             detail = result.stderr.decode("utf-8", errors="replace").strip()
             raise GitError(f"{error}: {detail}" if detail else error)
@@ -460,7 +468,10 @@ class Tree:
         if self.revision == WORKTREE:
             for path in wanted:
                 file = self.worktree_path(path)
-                if file is not None and file.is_file():
+                if file is not None and file.is_dir():
+                    self.types[path] = "tree"
+                elif file is not None:
+                    self.types[path] = "blob"
                     self.texts[path] = file.read_bytes().decode(
                         "utf-8", errors="replace"
                     )
@@ -477,17 +488,29 @@ class Tree:
         # Each object is a header line, its content and a newline; a path the
         # commit lacks is one line ending in missing or ambiguous.
         position = 0
+        missing = []
         for path in names:
             end = output.index(b"\n", position)
             header = output[position:end]
             position = end + 1
             if header.endswith((b" missing", b" ambiguous")):
+                missing.append(path)
                 continue
             _, kind, size = header.split()
             body = output[position : position + int(size)]
             position += int(size) + 1
+            self.types[path] = kind.decode()
             if kind == b"blob":
                 self.texts[path] = body.decode("utf-8", errors="replace")
+        # Git also says missing for a listed file whose object it cannot read,
+        # as in a partial clone, and that file must not pass as a new page.
+        for path in missing:
+            if self.listing().get(path) not in (None, "commit"):
+                raise GitError(
+                    f"{path} is in {self.revision} but git cannot read its "
+                    "contents; fetch the missing objects (a partial or damaged "
+                    "clone lacks them)"
+                )
 
     def read(self, path: str) -> str | None:
         self.read_many([path])
@@ -506,6 +529,14 @@ class Tree:
         if self.revision == WORKTREE:
             return self.worktree_path(path) is not None
         return path in self.listing()
+
+    def is_directory(self, path: str) -> bool:
+        if path == ".":
+            return True
+        if self.revision == WORKTREE:
+            file = self.worktree_path(path)
+            return file is not None and file.is_dir()
+        return self.listing().get(path) == "tree"
 
     def worktree_path(self, path: str) -> Path | None:
         """Return the file only if every part of path matches its spelling on disk.
@@ -1221,8 +1252,16 @@ def run(
     paths = sorted({repo_path(path) for path in [page_path, *extra]})
     docs_root = repo_path(docs_root)
     base_tree, head_tree = Tree(repo, base_rev), Tree(repo, head_rev)
+    if not head_tree.is_directory(docs_root):
+        raise InputError(f"the docs root {docs_root} is not a directory at {head_rev}")
     base_tree.read_many(paths)
     incoming = incoming_links(head_tree, docs_root, paths)
+    for tree in (base_tree, head_tree):
+        for path in paths:
+            if tree.types.get(path) == "tree":
+                raise InputError(
+                    f"{path} is a directory at {tree.revision}; name its page files"
+                )
     base = {path: page for path in paths if (page := base_tree.page(path)) is not None}
     head = {path: page for path in paths if (page := head_tree.page(path)) is not None}
     for path in paths:
@@ -1281,7 +1320,8 @@ def main(argv: list[str] | None = None) -> int:
             args.extra,
             args.docs_root,
         )
-    except GitError as error:
+    except (GitError, InputError, OSError) as error:
+        # An OSError is a file that git or the working tree could not read.
         print(f"ERROR: {error}; nothing was compared", file=sys.stderr)
         return 2
     for title, items in (
