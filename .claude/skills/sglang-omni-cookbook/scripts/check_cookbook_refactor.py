@@ -69,6 +69,7 @@ import sys
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
+from urllib.parse import unquote
 
 WORKTREE = "WORKTREE"
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -883,59 +884,90 @@ def compare_rows(base: Page, head_pages: list[Page], report: Report) -> None:
             report.note(f"table row added: {row.text}")
 
 
-def split_link(link: str) -> tuple[str, str]:
+def link_target(source: str, link: str, docs_root: str) -> tuple[str, str] | None:
+    """Resolve a link as MyST does: percent-decoded, from the document's directory.
+
+    A path starting with / is under the documentation root. A URL gives None.
+    """
+    if re.match(r"^[a-z][a-z0-9+.-]*:", link, re.I) or link.startswith("//"):
+        return None
     path, _, fragment = link.partition("#")
-    return path, fragment
+    path, fragment = unquote(path), unquote(fragment)
+    if not path:
+        return source, fragment
+    start = docs_root if path.startswith("/") else posixpath.dirname(source)
+    return posixpath.normpath(posixpath.join(start, path.lstrip("/"))), fragment
 
 
-def inbound_fragments(
-    tree: Tree, docs_root: str, page_path: str
-) -> dict[str, list[str]]:
-    """Map fragments other documents use for the page to the documents using them."""
-    stem = posixpath.splitext(posixpath.basename(page_path))[0]
-    pattern = re.compile(
-        rf"(?<![\w-]){re.escape(stem)}\.(?:md|html)#([A-Za-z0-9_.:-]+)"
-    )
-    found: dict[str, list[str]] = {}
-    documents = tree.documents(docs_root)
-    tree.read_many(documents)
-    for document in documents:
-        if document == page_path:
-            continue
-        text = tree.read(document) or ""
-        for fragment in pattern.findall(text):
-            found.setdefault(fragment, []).append(document)
+def source_path(tree: Tree, target: str) -> str:
+    """Name the document Sphinx publishes as a missing target.html, if there is one."""
+    stem, suffix = posixpath.splitext(target)
+    if suffix == ".html" and not tree.exists(target):
+        for source in (f"{stem}.md", f"{stem}.rst"):
+            if tree.exists(source):
+                return source
+    return target
+
+
+def incoming_links(
+    tree: Tree, docs_root: str, named: list[str]
+) -> dict[str, dict[str, list[str]]]:
+    """Map Markdown pages, then fragments, to the head documents that link there.
+
+    Links resolve from the linking document, so pages sharing a file name stay apart.
+    """
+    paths = list(dict.fromkeys([*named, *tree.documents(docs_root)]))
+    tree.read_many(paths)
+    found: dict[str, dict[str, list[str]]] = {}
+    for page in filter(None, map(tree.page, paths)):
+        for _, link in page.links:
+            resolved = link_target(page.path, link, docs_root)
+            if resolved is None or not resolved[1]:
+                continue
+            target = source_path(tree, resolved[0])
+            if target.endswith(".md"):
+                users = found.setdefault(target, {}).setdefault(resolved[1], [])
+                users.append(page.path)
     return found
 
 
 def check_anchors(
-    base: Page, head: Page, tree: Tree, docs_root: str, report: Report
+    base: Page | None,
+    head: Page,
+    incoming: dict[str, dict[str, list[str]]],
+    named: set[str],
+    report: Report,
 ) -> None:
+    """Check the anchors a page lost since the base and the links into the page."""
     head_anchors = set(head.anchors)
+    linked = incoming.get(head.path, {})
     lost = [
-        anchor for anchor in dict.fromkeys(base.anchors) if anchor not in head_anchors
+        anchor
+        for anchor in dict.fromkeys(base.anchors if base else [])
+        if anchor not in head_anchors
     ]
-    inbound = inbound_fragments(tree, docs_root, head.path)
-    own = {
-        fragment
-        for _, link in head.links
-        for path, fragment in [split_link(link)]
-        if not path and fragment
-    }
     for anchor in lost:
-        users = inbound.get(anchor, [])
+        users = sorted(set(linked.get(anchor, [])) - {head.path})
         if users:
-            report.fail(f"anchor #{anchor} removed but linked from {', '.join(users)}")
-        elif anchor in own:
-            report.fail(f"anchor #{anchor} removed but the page still links to it")
+            report.fail(
+                f"{head.path}: anchor #{anchor} removed but linked from {', '.join(users)}"
+            )
+        elif anchor in linked:
+            report.fail(
+                f"{head.path}: anchor #{anchor} removed but the page still links to it"
+            )
         else:
             report.warn(
-                f"anchor #{anchor} no longer defined (preserve it with <span id> if it was published)"
+                f"{head.path}: anchor #{anchor} no longer defined "
+                "(preserve it with <span id> if it was published)"
             )
-    for fragment, users in sorted(inbound.items()):
-        if fragment not in head_anchors and fragment not in lost:
+    # The link checks of the named pages already report their own broken links.
+    for fragment, users in sorted(linked.items()):
+        others = sorted(set(users) - named)
+        if fragment not in head_anchors and fragment not in lost and others:
             report.fail(
-                f"inbound link to #{fragment} from {', '.join(users)} has no target"
+                f"{head.path}: inbound link to #{fragment} from {', '.join(others)} "
+                "has no target"
             )
 
 
@@ -945,31 +977,28 @@ def check_duplicate_anchors(page: Page, report: Report) -> None:
         report.fail(f"anchor #{anchor} is defined more than once in {page.path}")
 
 
-def check_links(page: Page, tree: Tree, report: Report) -> None:
+def check_links(page: Page, tree: Tree, docs_root: str, report: Report) -> None:
     anchors = set(page.anchors)
-    page_dir = posixpath.dirname(page.path)
-    cache: dict[str, Page | None] = {}
     for number, link in page.links:
         where = f"{page.path} line {number}"
-        path, fragment = split_link(link)
-        if re.match(r"^[a-z][a-z0-9+.-]*:", link, re.I) or link.startswith("//"):
+        resolved = link_target(page.path, link, docs_root)
+        if resolved is None:
             continue
-        if not path:
+        target, fragment = resolved
+        if link.startswith("#"):
             if fragment and fragment not in anchors:
                 report.fail(f"{where}: link #{fragment} has no target on the page")
             continue
-        target = posixpath.normpath(posixpath.join(page_dir, path))
         if target == ".." or target.startswith("../"):
+            path = link.partition("#")[0]
             report.fail(f"{where}: link target {path} is outside the repository")
             continue
+        target = source_path(tree, target)
         if not target.endswith((".md", ".rst")):
             if not tree.exists(target):
                 report.fail(f"{where}: link target {target} does not exist")
             continue
-        if target not in cache:
-            source = tree.read(target)
-            cache[target] = parse_page(target, source) if source is not None else None
-        target_page = cache[target]
+        target_page = tree.page(target)
         if target_page is None:
             report.fail(f"{where}: link target {target} does not exist")
         elif (
@@ -996,6 +1025,7 @@ def run(
     report = Report()
     page_path = repo_path(page_path)
     extra = [repo_path(path) for path in extra]
+    docs_root = repo_path(docs_root)
     base_tree, head_tree = Tree(repo, base_rev), Tree(repo, head_rev)
     base_source = base_tree.read(page_path)
     head_source = head_tree.read(page_path)
@@ -1010,6 +1040,9 @@ def run(
             report.fail(f"{path} does not exist at {head_rev}")
         else:
             head_pages.append(parse_page(path, source))
+    named = {page.path for page in head_pages}
+    incoming = incoming_links(head_tree, docs_root, list(named))
+    old_pages: list[Page] = []
     if base_source is None:
         report.note(
             f"{page_path} does not exist at {base_rev}; it is checked as a new page, "
@@ -1030,11 +1063,14 @@ def run(
                 pooled.rows.setdefault(key, []).extend(rows)
         compare_fences([base, *old_pages], head_pages, report)
         compare_rows(pooled, head_pages, report)
-        check_anchors(base, head, head_tree, docs_root, report)
+        old_pages.insert(0, base)
+    bases = {page.path: page for page in old_pages}
+    for page in head_pages:
+        check_anchors(bases.get(page.path), page, incoming, named, report)
     # Every head page is published, whether or not it existed at the base.
     for page in head_pages:
         check_duplicate_anchors(page, report)
-        check_links(page, head_tree, report)
+        check_links(page, head_tree, docs_root, report)
     return report
 
 

@@ -1869,3 +1869,246 @@ def test_batched_reads_keep_missing_directories_and_undecodable_files_apart(
     assert tree.texts["docs/Model.md"] is None
     assert tree.exists("docs/model") and not tree.exists("docs/missing.md")
     assert "docs/latin1.md" in tree.documents("docs")
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_every_link_form_into_a_named_subpage_is_checked(
+    links: Path, committed: bool
+) -> None:
+    broken = TUNING
+    for title in TUNING_HEADINGS[1:]:
+        broken = broken.replace(f"## {title}\n\n", "")
+    broken = broken.replace("(explicit-target)=\n\n", "").replace(
+        '<span id="kept-id"></span>\n\n', ""
+    )
+    write_files(links, {SUB: broken})
+    head = checker.WORKTREE
+    if committed:
+        commit_all(links, "head")
+        head = "HEAD"
+    base = "HEAD~1" if committed else "HEAD"
+    report = checker.run(links, base, head, "docs/model.md", [SUB], "docs")
+    line = broken.split("\n").index("See [form 10](#form-10).") + 1
+    assert report.failures == [
+        lost("form-1", "docs/model/notes.md"),
+        lost("form-2", "docs/model/notes.md"),
+        lost("form-3", "docs/other.md"),
+        lost("form-4", "docs/nested/deep/page.md"),
+        lost("form-5", "docs/index.md"),
+        lost("form-6", "docs/index.md"),
+        lost("form-7", "docs/index.md"),
+        f"{SUB}: anchor #form-10 removed but the page still links to it",
+        lost("café", "docs/index.md"),
+        lost("explicit-target", "docs/other.md"),
+        lost("kept-id", "docs/nested/deep/page.md"),
+        f"{SUB} line {line}: link #form-10 has no target on the page",
+    ]
+    # Another case of the file name, a fenced link and a link leaving the
+    # repository do not reach the page.
+    assert report.warnings == [
+        f"{SUB}: anchor #{anchor} no longer defined (preserve it with <span id> if"
+        " it was published)"
+        for anchor in ("form-8", "form-9", "form-11")
+    ]
+    assert report.notes == []
+
+
+def test_the_renamed_heading_of_a_named_subpage_fails(links: Path) -> None:
+    write_files(links, {SUB: TUNING.replace("## Published", "## Renamed")})
+    report = checker.run(
+        links, "HEAD", checker.WORKTREE, "docs/model.md", [SUB], "docs"
+    )
+    assert report.failures == [lost("published", "docs/other.md")]
+    assert report.warnings == [] and report.notes == []
+    assert (
+        checker.main(["HEAD", "WORKTREE", "docs/model.md", SUB, "--repo", str(links)])
+        == 1
+    )
+
+
+def test_pages_that_share_a_file_name_keep_their_incoming_links_apart(
+    links: Path,
+) -> None:
+    pages = ["docs/qwen/tuning.md", "docs/drama/tuning.md"]
+    # Committed heads are indexed from git, working trees from the disk.
+    for head, named in (("HEAD", [pages[0]]), (checker.WORKTREE, pages[::-1])):
+        report = checker.run(links, "HEAD", head, named[0], named[1:], "docs")
+        assert report.failures == [] and report.warnings == [], named
+        assert report.notes == [], named
+    renamed = {path: LINKS[path].replace("## Shared", "## Common") for path in pages}
+    write_files(links, {pages[0]: renamed[pages[0]]})
+    report = checker.run(links, "HEAD", checker.WORKTREE, pages[0], [], "docs")
+    assert report.failures == [
+        "docs/qwen/tuning.md: anchor #shared removed but linked from docs/qwen.md"
+    ]
+    write_files(links, {pages[0]: LINKS[pages[0]], pages[1]: renamed[pages[1]]})
+    report = checker.run(links, "HEAD", checker.WORKTREE, pages[0], [pages[1]], "docs")
+    assert report.failures == [
+        "docs/drama/tuning.md: anchor #shared removed but linked from docs/drama.md"
+    ]
+
+
+def test_fenced_removed_and_updated_incoming_links_do_not_fail(links: Path) -> None:
+    other = LINKS["docs/other.md"]
+    for files, gone in (
+        # The only link to #form-9 is inside a fenced block.
+        ({SUB: TUNING.replace("## Form 9", "## Form nine")}, "form-9"),
+        # The link is removed together with the heading.
+        (
+            {
+                SUB: TUNING.replace("## Published", "## Renamed"),
+                "docs/other.md": other.replace(
+                    "[link](model/tuning.md#published)\n", ""
+                ),
+            },
+            "published",
+        ),
+        # The link follows the renamed heading.
+        (
+            {
+                SUB: TUNING.replace("## Published", "## Renamed"),
+                "docs/other.md": other.replace("#published", "#renamed"),
+            },
+            "published",
+        ),
+    ):
+        write_files(links, {**LINKS, **files})
+        report = checker.run(links, "HEAD", checker.WORKTREE, SUB, [], "docs")
+        assert report.failures == [], files
+        assert report.warnings == [
+            f"{SUB}: anchor #{gone} no longer defined (preserve it with <span id> if"
+            " it was published)"
+        ]
+
+
+def test_broken_links_and_duplicate_anchors_fail_on_new_and_existing_subpages(
+    links: Path,
+) -> None:
+    setup = (
+        "# Setup\n\n[a](../nowhere.md#x) [b](../../../x.md)\n\n"
+        "[ok](tuning.html#published) [ok](tuning.md#caf%C3%A9) [ok](/model/tuning.md#form-1)"
+        " [ok](../qwen/tuning.md#shared) [ok](reference.md)\n"
+    )
+    tuning = TUNING.replace(
+        "## Explicit", '## Explicit\n\n<span id="published"></span>'
+    )
+    tuning += "\nSee [gone](missing.md).\n"
+    write_files(links, {"docs/model/setup.md": setup, SUB: tuning})
+    named = [SUB, "docs/model/setup.md"]
+    report = checker.run(
+        links, "HEAD", checker.WORKTREE, "docs/model.md", named, "docs"
+    )
+    assert sorted(report.failures) == [
+        "anchor #published is defined more than once in docs/model/tuning.md",
+        "docs/model/setup.md line 3: link target ../../../x.md is outside the repository",
+        "docs/model/setup.md line 3: link target docs/nowhere.md does not exist",
+        f"{SUB} line {tuning.count(chr(10))}: link target docs/model/missing.md does not exist",
+    ]
+
+
+def test_link_target_resolves_like_myst() -> None:
+    resolve = checker.link_target
+    page = "docs/cookbook/qwen3_tts/tuning.md"
+    assert resolve(page, "#a", "docs") == (page, "a")
+    assert resolve(page, "reference.md#b", "docs") == (
+        "docs/cookbook/qwen3_tts/reference.md",
+        "b",
+    )
+    assert resolve(page, "./x/../reference.md", "docs") == (
+        "docs/cookbook/qwen3_tts/reference.md",
+        "",
+    )
+    assert resolve(page, "../fishaudio_drama3/tuning.md#c", "docs") == (
+        "docs/cookbook/fishaudio_drama3/tuning.md",
+        "c",
+    )
+    assert resolve(page, "/basic_usage/tts.md#d", "docs") == (
+        "docs/basic_usage/tts.md",
+        "d",
+    )
+    assert resolve(page, "my%20page.md#caf%C3%A9", "docs") == (
+        "docs/cookbook/qwen3_tts/my page.md",
+        "café",
+    )
+    assert resolve(page, "../../../../x.md", "docs") == ("../x.md", "")
+    assert resolve(page, "Tuning.md", "docs") == (
+        "docs/cookbook/qwen3_tts/Tuning.md",
+        "",
+    )
+    for url in ("https://example.com/x.md#a", "mailto:a@b.c", "//cdn/x.md"):
+        assert resolve(page, url, "docs") is None
+
+
+def reference_target(root: str, source: str, link: str) -> tuple[str, str] | None:
+    """Resolve a link segment by segment, independently of the checker."""
+    path, _, fragment = link.partition("#")
+    if not path:
+        return source, fragment
+    parts = root.split("/") if path.startswith("/") else source.split("/")[:-1]
+    for segment in path.split("/"):
+        if segment == "..":
+            if not parts:
+                return None
+            parts.pop()
+        elif segment not in ("", "."):
+            parts.append(segment)
+    return "/".join(parts), fragment
+
+
+def random_link(rng: random.Random, root: str, source: str, target: str) -> str:
+    """Spell a link from source to target with random ./, ../ and detour parts."""
+    if source == target and rng.random() < 0.3:
+        return ""
+    if rng.random() < 0.2:
+        return "/" + target[len(root) + 1 :]
+    here, there = source.split("/")[:-1], target.split("/")
+    common = 0
+    while common < min(len(here), len(there) - 1) and here[common] == there[common]:
+        common += 1
+    parts = [".."] * (len(here) - common) + there[common:]
+    if rng.random() < 0.4:
+        parts.insert(rng.randrange(len(parts)), ".")
+    if rng.random() < 0.4:
+        index = rng.randrange(len(parts))
+        parts[index:index] = [rng.choice(["a", "b", "c", "x"]), ".."]
+    return "/".join(parts)
+
+
+SECTIONS = ["Alpha", "Beta", "Gamma"]
+
+
+def random_docs(
+    seed: int,
+) -> tuple[str, dict[str, str], list[tuple[str, int, str, bool]]]:
+    """Build a docs tree with repeated file names and random links between its pages."""
+    rng = random.Random(seed)
+    root = f"docs{seed}"
+    docs = [
+        "/".join(filter(None, [root, folder, name]))
+        for folder in ["", "a", "b", "a/c", "b/c"]
+        for name in rng.sample(["tuning.md", "index.md", "page.md"], rng.randint(1, 2))
+    ]
+    files, links = {}, []
+    for source in docs:
+        lines = ["# Title", ""] + [
+            line for title in SECTIONS for line in (f"## {title}", "")
+        ]
+        for _ in range(rng.randint(2, 5)):
+            target, section = rng.choice(docs), rng.choice(SECTIONS)
+            link = random_link(rng, root, source, target) + f"#{section.lower()}"
+            fenced = rng.random() < 0.15
+            lines += ["```md"] if fenced else []
+            lines.append(f"[{section}]({link})")
+            links.append((source, len(lines), link, fenced))
+            lines += ["```", ""] if fenced else [""]
+        files[source] = "\n".join(lines)
+    return root, files, links
+
+
+@pytest.mark.parametrize("seed", range(300))
+def test_property_links_resolve_like_a_segment_by_segment_resolver(seed: int) -> None:
+    root, _, links = random_docs(seed)
+    for source, _, link, _ in links:
+        assert checker.link_target(source, link, root) == reference_target(
+            root, source, link
+        )
