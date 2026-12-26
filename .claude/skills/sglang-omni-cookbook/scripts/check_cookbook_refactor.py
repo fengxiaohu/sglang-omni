@@ -456,7 +456,18 @@ def first_line(text: str) -> str:
 
 
 def command_lines(body: str) -> list[str]:
-    return [line for line in body.split("\n") if line.strip()]
+    """Return the lines that are not blank, and a blank line that ends a continued line.
+
+    After a trailing backslash a blank line ends the command, unless only blank lines follow.
+    """
+    lines = body.split("\n")
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return [
+        line if line.strip() else ""
+        for index, line in enumerate(lines)
+        if line.strip() or (index and lines[index - 1].rstrip().endswith("\\"))
+    ]
 
 
 def tiling(
@@ -469,19 +480,42 @@ def tiling(
     """
     names = list(dict.fromkeys(pages or [""] * len(pieces)))
     group = [names.index(page) for page in pages] if pages else [0] * len(pieces)
-    failed: set[tuple[int, tuple[int, ...]]] = set()
+    keys = [(page, tuple(lines)) for page, lines in zip(group, pieces)]
+    # Pages holding the same pieces in the same order are interchangeable, so a
+    # failure is remembered by what each kind of page has left, not by page.
+    content = [
+        tuple(key[1] for key in keys if key[0] == page) for page in range(len(names))
+    ]
+    kind = [content.index(lines) for lines in content]
+    left = [
+        sum(1 for g in group[index:] if g == page) for index, page in enumerate(group)
+    ]
+    failed: set[tuple[int, tuple[tuple[int, int], ...]]] = set()
 
     def search(
         position: int, last: tuple[int, ...], chosen: list[int]
     ) -> list[int] | None:
         if position == len(target):
             return chosen if len(chosen) >= 2 else None
-        if (position, last) in failed:
+        state = (
+            position,
+            tuple(
+                sorted(
+                    (kind[page], left[index] - 1 if index >= 0 else len(content[page]))
+                    for page, index in enumerate(last)
+                )
+            ),
+        )
+        if state in failed:
             return None
+        tried: set[tuple[int, tuple[str, ...]]] = set()
         for index, lines in enumerate(pieces):
             page = group[index]
-            if index <= last[page] or not lines:
+            # A later piece with the same lines on the same page has fewer
+            # pieces left after it, so it cannot succeed where this one failed.
+            if index <= last[page] or not lines or keys[index] in tried:
                 continue
+            tried.add(keys[index])
             if target[position : position + len(lines)] == lines:
                 after = last[:page] + (index,) + last[page + 1 :]
                 found = search(position + len(lines), after, [*chosen, index])
@@ -490,7 +524,7 @@ def tiling(
         # Past the first piece every completion has two pieces, so a failure
         # from this state holds for every path that reaches it.
         if position:
-            failed.add((position, last))
+            failed.add(state)
         return None
 
     return search(0, (-1,) * len(names), []) if target else None
@@ -654,15 +688,18 @@ def compare_fences(
     # one copy moved and another was replaced, the replaced one is left over.
     places = {(new_gap[b], b.info) for b in added if b in new_gap}
     order = sorted(removed, key=lambda b: (old_gap.get(b), b.info) in places)
+    moved: list[Block] = []
     for block in order:
         same = next((i for i, b in enumerate(added) if b.body == block.body), None)
         if same is not None:
             removed.remove(block)
+            moved.append(block)
             del added[same]
     for block in [b for b in order if b in removed]:
         same = next((i for i, b in enumerate(added) if b.lines == block.lines), None)
         if same is not None:
             removed.remove(block)
+            moved.append(block)
             del added[same]
             report.note(f"fenced block changed only in blank lines {block.label}")
     for block in [b for b in order if b in removed]:
@@ -670,6 +707,9 @@ def compare_fences(
         if parts:
             pieces = [added[i] for i in parts]
             removed.remove(block)
+            # A block split where it stood has not left its place.
+            if all(new_gap.get(piece) != old_gap.get(block) for piece in pieces):
+                moved.append(block)
             for i in sorted(parts, reverse=True):
                 del added[i]
             report.warn(
@@ -714,6 +754,15 @@ def compare_fences(
         )
     for block in unpaired:
         report.warn(f"fenced block removed {block.label}")
+    # A new block where a moved one stood may be a move plus a new command or a
+    # replacement whose old text survives elsewhere; a reviewer has to decide.
+    for block, other in replaced_in_place(moved, added, old_gap, new_gap):
+        added.remove(other)
+        report.warn(
+            f"fenced block moved and a new block of the same language took its place"
+            f" {block.label}; confirm the new block is not a replacement"
+            f"\n      {block_diff(block.body, other.body)}"
+        )
     for block in added:
         report.note(f"fenced block added: {first_line(block.body)}")
 

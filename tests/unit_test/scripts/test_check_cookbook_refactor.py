@@ -945,7 +945,7 @@ def test_a_moved_copy_beside_a_replaced_copy() -> None:
     assert report.warnings == [
         f"fenced block split into 2 blocks, every line kept in order {SERVE_LABEL}"
     ]
-    spaced = SERVE.replace("\n", "\n\n", 1)
+    spaced = f"\n{SERVE}\n  \n"
     head = bash_page("p.md", FETCH, READY, HEALTH, MODELS, spaced)
     report = fences_report([base], [head])
     assert len(report.failures) == 1 and report.warnings == []
@@ -1101,8 +1101,8 @@ def test_end_to_end_fails_when_either_copy_of_a_launch_command_is_replaced(
     assert run.returncode == 1 and run.stdout == out
     # Moving the second copy to another section is not a change.
     moved = QWEN_LAYOUT.format(
-        first=SERVE, second=HEALTH, tuning=f"\n```bash\n{SERVE}\n```\n"
-    )
+        first=SERVE, second="", tuning=f"\n```bash\n{SERVE}\n```\n"
+    ).replace("```bash\n\n```\n", "")
     page.write_text(moved, encoding="utf-8")
     assert checker.main(argv) == 0
     out = capsys.readouterr().out
@@ -1198,8 +1198,8 @@ def test_property_inserting_a_block_anywhere_is_one_note() -> None:
 def test_property_a_blank_line_change_in_any_occurrence_is_one_note() -> None:
     for sequence in SMALL_SEQUENCES:
         for index in range(len(sequence)):
-            spaced = sequence[index].replace("\n", "\n\n", 1)
-            spaced = spaced if spaced != sequence[index] else "\n" + spaced
+            # Lines that end in a backslash continue, so blank lines go around the block.
+            spaced = f"\n{sequence[index]}\n  \n"
             head = sequence[:index] + [spaced] + sequence[index + 1 :]
             report = fences_report(
                 [bash_page("p.md", *sequence)], [bash_page("p.md", *head)]
@@ -2425,3 +2425,154 @@ def test_a_broken_link_into_a_named_page_is_reported_once(links: Path) -> None:
         f"{SUB}: inbound link to #never-there from docs/other.md has no target",
         f"docs/model/setup.md line 3: {SUB} has no anchor #never-there",
     ]
+
+
+# Round 2b fenced blocks
+
+MOVED_WARNING = (
+    "fenced block moved and a new block of the same language took its place {};"
+    " confirm the new block is not a replacement"
+)
+
+
+def test_a_new_block_where_a_moved_block_stood_is_a_warning() -> None:
+    # The replaced copy's text survives on a new subpage, so the change reads as
+    # a move plus a new command or as a replacement; a reviewer decides.
+    base = [bash_page("p.md", FETCH, SERVE, SERVE, HEALTH)]
+    head = [bash_page("p.md", FETCH, READY, SERVE, HEALTH), bash_page("p/q.md", SERVE)]
+    report = fences_report(base, head)
+    assert report.failures == [] and report.notes == []
+    assert len(report.warnings) == 1
+    assert report.warnings[0].startswith(MOVED_WARNING.format(SERVE_LABEL))
+    assert f"+{READY}" in report.warnings[0]
+    # The same holds for a block that appears once, moved on the page or to a
+    # subpage, also when it gained a blank line or was split on the way.
+    base = [bash_page("p.md", FETCH, SERVE, HEALTH)]
+    for head in (
+        [bash_page("p.md", FETCH, READY, HEALTH), bash_page("p/q.md", SERVE)],
+        [bash_page("p.md", SERVE, FETCH, READY, HEALTH)],
+        [bash_page("p.md", FETCH, READY, HEALTH), bash_page("p/q.md", f"\n{SERVE}")],
+        [bash_page("p.md", FETCH, READY, HEALTH), bash_page("p/q.md", *SERVE_HALVES)],
+    ):
+        report = fences_report(base, head)
+        assert report.failures == [], head
+        assert not any(note.startswith("fenced block added") for note in report.notes)
+        moved = [w for w in report.warnings if w.startswith("fenced block moved")]
+        assert len(moved) == 1 and f"+{READY}" in moved[0], report.warnings
+
+
+def test_each_moved_block_explains_at_most_one_new_block() -> None:
+    base = [bash_page("p.md", FETCH, SERVE, HEALTH)]
+    head = [
+        bash_page("p.md", FETCH, READY, "ls", HEALTH),
+        bash_page("p/q.md", SERVE),
+    ]
+    report = fences_report(base, head)
+    assert report.failures == []
+    assert len(report.warnings) == 1
+    assert report.warnings[0].startswith(MOVED_WARNING.format(SERVE_LABEL))
+    assert len(report.notes) == 1 and report.notes[0].startswith("fenced block added")
+
+
+def test_a_move_beside_new_blocks_elsewhere_stays_quiet_or_a_note() -> None:
+    base = [bash_page("p.md", FETCH, SERVE, HEALTH)]
+    # A pure move leaves no new block behind.
+    head = [bash_page("p.md", FETCH, HEALTH), bash_page("p/q.md", SERVE)]
+    assert quiet(fences_report(base, head))
+    # A new block of another language, or one in another gap, is only added.
+    json_page = checker.Page(
+        "p.md", fences=[("bash", FETCH), ("json", "{}"), ("bash", HEALTH)]
+    )
+    for head in (
+        [json_page, bash_page("p/q.md", SERVE)],
+        [bash_page("p.md", FETCH, HEALTH, READY), bash_page("p/q.md", SERVE)],
+    ):
+        report = fences_report(base, head)
+        assert report.failures == [] and report.warnings == [], head
+        assert len(report.notes) == 1 and report.notes[0].startswith(
+            "fenced block added"
+        )
+
+
+def test_a_block_split_where_it_stood_beside_a_new_block_is_not_moved() -> None:
+    base = bash_page("p.md", FETCH, SERVE, HEALTH)
+    head = bash_page("p.md", FETCH, *SERVE_HALVES, READY, HEALTH)
+    report = fences_report([base], [head])
+    assert report.failures == []
+    assert report.warnings == [
+        f"fenced block split into 2 blocks, every line kept in order {SERVE_LABEL}"
+    ]
+    assert report.notes == [f"fenced block added: {READY}"]
+
+
+def test_a_blank_line_after_a_continued_line_is_a_change() -> None:
+    assert checker.command_lines("a \\\n\nb") == ["a \\", "", "b"]
+    assert checker.command_lines("a \\\n  \n\nb") == ["a \\", "", "b"]
+    assert checker.command_lines("a \\\nb\n\n") == ["a \\", "b"]
+    assert checker.command_lines("a\n\nb\n  ") == ["a", "b"]
+    broken = SERVE.replace("\\\n", "\\\n\n", 1)
+    report = fences_report([bash_page("p.md", SERVE)], [bash_page("p.md", broken)])
+    assert report.warnings == [] and report.notes == []
+    assert len(report.failures) == 1
+    assert report.failures[0].startswith(f"fenced block changed {SERVE_LABEL}")
+    # Blank lines elsewhere, or after the last line, are still layout.
+    for spaced in (f"\n{SERVE}", f"{SERVE}\n\n", "hf download x\n\nsgl-omni serve"):
+        original = spaced.strip("\n").replace("\n\n", "\n")
+        report = fences_report(
+            [bash_page("p.md", original)], [bash_page("p.md", spaced)]
+        )
+        assert report.failures == [] and report.warnings == [], spaced
+        assert len(report.notes) == 1 and "only in blank lines" in report.notes[0]
+
+
+def test_tiling_stays_fast_on_identical_blocks_over_many_pages() -> None:
+    for page_count, per_page in ((3, 20), (6, 8)):
+        count = page_count * per_page
+        pages = [f"p{index % page_count}.md" for index in range(count)]
+        pieces = [["echo ok"]] * count
+        started = time.perf_counter()
+        assert (
+            checker.tiling(["echo ok"] * (count - 2) + ["done"], pieces, pages) is None
+        )
+        assert len(checker.tiling(["echo ok"] * count, pieces, pages) or []) == count
+        assert time.perf_counter() - started < 2, (page_count, per_page)
+
+
+def reference_tiling(
+    target: list[str], pieces: list[list[str]], pages: list[str]
+) -> bool:
+    """Try every ordered choice of two or more pieces, keeping page order on each page."""
+    for count in range(2, len(pieces) + 1):
+        for chosen in itertools.permutations(range(len(pieces)), count):
+            ordered = all(
+                chosen[p] < chosen[q]
+                for p, q in itertools.combinations(range(count), 2)
+                if pages[chosen[p]] == pages[chosen[q]]
+            )
+            joined = [line for index in chosen for line in pieces[index]]
+            if ordered and joined == target:
+                return True
+    return False
+
+
+def test_property_tiling_agrees_with_an_exhaustive_search() -> None:
+    rng = random.Random(3)
+    for _ in range(300):
+        pieces = [
+            [rng.choice("ab") for _ in range(rng.randrange(1, 3))]
+            for _ in range(rng.randrange(2, 6))
+        ]
+        pages = [rng.choice(["p.md", "q.md", "r.md"]) for _ in pieces]
+        target = [rng.choice("ab") for _ in range(rng.randrange(2, 6))]
+        found = checker.tiling(target, pieces, pages)
+        assert (found is not None) == reference_tiling(target, pieces, pages), (
+            target,
+            pieces,
+            pages,
+        )
+        if found is not None:
+            assert len(found) >= 2 and len(set(found)) == len(found)
+            assert [line for index in found for line in pieces[index]] == target
+            for a, b in itertools.combinations(range(len(found)), 2):
+                if pages[found[a]] == pages[found[b]]:
+                    assert found[a] < found[b]
