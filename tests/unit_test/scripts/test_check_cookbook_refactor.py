@@ -2130,6 +2130,13 @@ NEW_SCENARIOS = {
         [],
         [new_note("docs/new.md")],
     ),
+    "new page in path order first and changed subpage command": (
+        {"docs/a.md": NEW, SUB: TUNING.replace("8000", "9000")},
+        ["docs/a.md", SUB],
+        ["fenced block changed (bash): serve --port 8000"],
+        [],
+        [new_note("docs/a.md")],
+    ),
     "new page and changed subpage row": (
         {"docs/new.md": NEW, SUB: TUNING.replace("`30`", "`20`")},
         ["docs/new.md", SUB],
