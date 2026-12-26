@@ -2106,13 +2106,12 @@ def random_docs(
     return root, files, links
 
 
-@pytest.mark.parametrize("seed", range(300))
-def test_property_links_resolve_like_a_segment_by_segment_resolver(seed: int) -> None:
-    root, _, links = random_docs(seed)
-    for source, _, link, _ in links:
-        assert checker.link_target(source, link, root) == reference_target(
-            root, source, link
-        )
+def test_property_links_resolve_like_a_segment_by_segment_resolver() -> None:
+    for seed in range(300):
+        root, _, links = random_docs(seed)
+        for source, _, link, _ in links:
+            expected = reference_target(root, source, link)
+            assert checker.link_target(source, link, root) == expected, (seed, link)
 
 
 NEW_SCENARIOS = {
