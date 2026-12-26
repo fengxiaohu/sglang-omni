@@ -2576,3 +2576,217 @@ def test_property_tiling_agrees_with_an_exhaustive_search() -> None:
             for a, b in itertools.combinations(range(len(found)), 2):
                 if pages[found[a]] == pages[found[b]]:
                     assert found[a] < found[b]
+
+
+# Round 2b page parsing and anchors
+
+
+def committed_docs(tmp_path: Path, files: dict[str, str]) -> Path:
+    """Commit files to a new repository; the test then changes the working tree."""
+    root = tmp_path / "docs-repo"
+    write_files(root, files)
+    git(root, "init", "-q", "-b", "main")
+    git(root, "config", "core.autocrlf", "false")
+    commit_all(root, "base")
+    return root
+
+
+def check_worktree(root: Path, *pages: str) -> checker.Report:
+    return checker.run(
+        root, "HEAD", checker.WORKTREE, pages[0], list(pages[1:]), "docs"
+    )
+
+
+LABELLED = (
+    "# Guide\n\n(configuration)=\n\n### Configuration\n\n"
+    "(first)=\n(second)=\n\n## Second\n\nText.\n"
+)
+
+
+def test_a_label_above_a_heading_of_its_slug_is_one_anchor() -> None:
+    page = checker.parse_page("p.md", LABELLED)
+    assert page.anchors == ["guide", "configuration", "first", "second"]
+    assert page.labels == ["configuration", "first", "second"]
+    report = checker.Report()
+    checker.check_duplicate_anchors(page, report)
+    assert report.failures == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        '<span id="configuration"></span>\n\n## Configuration\n',
+        "(configuration)=\n<span></span>\n## Configuration\n",
+        "(configuration)=\n% a comment\n## Configuration\n",
+        "(configuration)=\n(configuration)=\n## Other\n",
+        "(configuration)=\n\nText.\n\n## Configuration\n",
+    ],
+)
+def test_an_id_defined_twice_still_fails(source: str) -> None:
+    # Sphinx renders each of these ids twice: the label does not join the heading.
+    report = checker.Report()
+    checker.check_duplicate_anchors(checker.parse_page("p.md", source), report)
+    assert report.failures == [
+        "anchor #configuration is defined more than once in p.md"
+    ]
+
+
+@pytest.mark.parametrize(
+    "title, section",
+    [
+        ("pip / uv", "pip-uv"),
+        ("Use `--enable-realtime`", "use-enable-realtime"),
+        ("Café & Ünïcode 1.2", "cafe-unicode-1-2"),
+        ("中文 标题", ""),
+        ("1.2 Release notes", "release-notes"),
+        ("[Link](x.md) and *emphasis*", "link-and-emphasis"),
+        ("A_b.C  d", "a-b-c-d"),
+    ],
+)
+def test_section_ids_match_docutils(title: str, section: str) -> None:
+    # Each value is what docutils.nodes.make_id returns for the rendered title.
+    assert checker.section_id(title) == section
+
+
+def test_links_reach_the_docutils_section_id_of_a_heading(tmp_path: Path) -> None:
+    page = checker.parse_page("p.md", "[a](#pip-uv) [b](#pip--uv)\n\n## pip / uv\n")
+    assert page.anchors == ["pip--uv"] and page.aliases == ["pip-uv"]
+    report = checker.Report()
+    checker.check_links(page, None, "docs", report)
+    assert report.failures == []
+    # Only the myst anchors and explicit ids must be unique.
+    page = checker.parse_page("p.md", "## pip / uv\n\n## pip / uv\n")
+    checker.check_duplicate_anchors(page, report)
+    assert report.failures == []
+    root = committed_docs(
+        tmp_path,
+        {
+            "docs/page.md": "# Page\n\n## pip uv\n",
+            "docs/other.md": "[x](page.md#pip-uv)\n",
+        },
+    )
+    write_files(root, {"docs/page.md": "# Page\n\n## pip / uv\n"})
+    report = check_worktree(root, "docs/page.md")
+    # The old anchor is the new heading's section id, so nothing was lost.
+    assert report.failures == [] and report.warnings == []
+    write_files(root, {"docs/page.md": "# Page\n\n## Use `--enable-realtime`\n"})
+    report = check_worktree(root, "docs/page.md")
+    assert report.failures == [
+        "docs/page.md: anchor #pip-uv removed but linked from docs/other.md"
+    ]
+
+
+def test_ref_roles_are_collected_outside_code_fences() -> None:
+    page = checker.parse_page(
+        "p.md",
+        "See {ref}`the setup <setup-label>` and {ref}`plain-label`.\n\n"
+        "```bash\necho {ref}`fenced-label`\n```\n\n"
+        "```{note}\nAlso {ref}`noted-label`.\n```\n",
+    )
+    assert page.refs == [(1, "setup-label"), (1, "plain-label"), (8, "noted-label")]
+
+
+LINK_FORMS = """# Page
+
+[titled](a.md#titled "Title") [single](a.md#single 'Title') [angle](<a b.md#angle>)
+[ref][r] and a footnote[^f].
+
+[r]: a.md#definition
+[^f]: Not a link definition.
+
+<a href="a.html#html">html</a>
+
+```{note}
+[in note](a.md#note)
+```
+
+````{tabs}
+```{tab} First
+[in tab](a.md#tab)
+```
+```{code-tab} py
+[in code tab](a.md#code-tab)
+```
+````
+
+````{warning}
+```bash
+[in bash](a.md#bash)
+```
+[after bash](a.md#after-bash)
+````
+
+```{code-block} md
+[in code-block](a.md#code-block)
+```
+
+```{toctree}
+a
+```
+"""
+
+
+def test_every_link_form_is_collected_and_code_is_not() -> None:
+    page = checker.parse_page("p.md", LINK_FORMS)
+    assert page.links == [
+        (3, "a.md#titled"),
+        (3, "a.md#single"),
+        (3, "a b.md#angle"),
+        (6, "a.md#definition"),
+        (9, "a.html#html"),
+        (12, "a.md#note"),
+        (17, "a.md#tab"),
+        (28, "a.md#after-bash"),
+    ]
+
+
+def test_a_lost_anchor_linked_by_a_titled_link_fails(tmp_path: Path) -> None:
+    page = "# Page\n\n## Server\n"
+    linked = {
+        "docs/titled.md": '[s](page.md#server "Server")\n',
+        "docs/defined.md": "[s][srv]\n\n[srv]: page.md#server\n",
+        "docs/html.md": '<a href="page.html#server">s</a>\n',
+        "docs/note.md": "```{note}\n[s](page.md#server)\n```\n",
+    }
+    root = committed_docs(tmp_path, {"docs/page.md": page, **linked})
+    write_files(root, {"docs/page.md": "# Page\n\n## Renamed\n"})
+    report = check_worktree(root, "docs/page.md")
+    assert report.failures == [
+        "docs/page.md: anchor #server removed but linked from "
+        + ", ".join(sorted(linked))
+    ]
+
+
+INDENTED = (
+    "- **verbose_json**, the OpenAI shape:\n\n"
+    '  ```json\n  {\n    "task": "transcribe",\n    "text": "..."\n  }\n  ```\n'
+)
+
+
+def test_a_fence_indented_in_a_list_item_compares_without_its_indentation() -> None:
+    base = checker.parse_page("p.md", INDENTED)
+    assert base.fences == [("json", '{\n  "task": "transcribe",\n  "text": "..."\n}')]
+    dedented = INDENTED.replace("\n  ", "\n").replace(
+        "- **verbose_json**", "**verbose_json**"
+    )
+    report = checker.Report()
+    checker.compare_fences([base], [checker.parse_page("p.md", dedented)], report)
+    assert report.failures == [] and report.warnings == [] and report.notes == []
+
+
+def test_a_byte_order_mark_does_not_hide_the_first_heading(tmp_path: Path) -> None:
+    assert checker.parse_page("p.md", "\ufeff# Title\n").anchors == ["title"]
+    root = committed_docs(
+        tmp_path,
+        {"docs/page.md": "# Title\n", "docs/other.md": "[t](page.md#title)\n"},
+    )
+    (root / "docs" / "page.md").write_bytes("\ufeff# Title\n".encode("utf-8"))
+    report = check_worktree(root, "docs/page.md")
+    assert report.failures == [] and report.warnings == []
+
+
+def test_a_heading_link_with_bracketed_words_keeps_only_its_text() -> None:
+    title = "[2026-05-11 — PR #428: [Feat][Higgs-TTS] Add TTS](https://github.com/a/b/pull/428)"
+    # The ids Sphinx renders for this heading.
+    assert checker.slugify(title) == "2026-05-11--pr-428-feathiggs-tts-add-tts"
+    assert checker.section_id(title) == "pr-428-feat-higgs-tts-add-tts"

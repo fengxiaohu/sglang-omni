@@ -79,6 +79,7 @@ import posixpath
 import re
 import subprocess
 import sys
+import unicodedata
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -95,7 +96,38 @@ TABLE_END_RE = re.compile(r"^ {0,3}(>|[-+*]\s|\d{1,9}[.)]\s|#{1,6}(\s|$))")
 CELL_SPLIT_RE = re.compile(r"(?<!\\)\|")
 ID_RE = re.compile(r"""<[a-zA-Z][^>]*\sid=["']([^"']+)["']""")
 MYST_TARGET_RE = re.compile(r"^\(([^)\s]+)\)=\s*$")
-LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
+# An inline link destination, bare or in angle brackets, with an optional title.
+LINK_RE = re.compile(
+    r"""\]\(\s*(?:<([^<>\n]*)>|([^)\s]+))(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)"""
+)
+# A link reference definition; [^note]: starts a footnote instead.
+REFERENCE_RE = re.compile(r"^ {0,3}\[(?!\^)[^\]]+\]:\s*(?:<([^<>\n]*)>|(\S+))")
+HREF_RE = re.compile(r"""<[a-zA-Z][^>]*\shref=["']([^"']+)["']""")
+REF_ROLE_RE = re.compile(r"\{(?:std:)?ref\}`([^`]+)`")
+# Directives whose body MyST parses as Markdown, so links in them are links.
+MARKDOWN_DIRECTIVES = {
+    "admonition",
+    "attention",
+    "caution",
+    "container",
+    "danger",
+    "deprecated",
+    "error",
+    "group-tab",
+    "hint",
+    "important",
+    "note",
+    "only",
+    "seealso",
+    "sidebar",
+    "tab",
+    "tabs",
+    "tip",
+    "topic",
+    "versionadded",
+    "versionchanged",
+    "warning",
+}
 CHANGED_RATIO = 0.6
 # Header titles of columns that explain a row rather than state a value. A
 # change in one of them is a wording change for a reviewer to confirm; a change
@@ -151,12 +183,29 @@ def key_index(header: tuple[str, ...]) -> int:
     )
 
 
+def heading_text(title: str) -> str:
+    """Return a heading title without code span marks, link targets or HTML tags."""
+    text = re.sub(r"`([^`]*)`", r"\1", title)
+    # Link text may hold bracketed words, such as [Feat][TTS] in a PR title.
+    text = re.sub(r"\[((?:[^\[\]]|\[[^\]]*\])*)\]\([^)]*\)", r"\1", text)
+    return re.sub(r"<[^>]+>", "", text).strip()
+
+
 def slugify(title: str) -> str:
     """Reproduce the myst-parser heading anchor for one heading title."""
-    text = re.sub(r"`([^`]*)`", r"\1", title)
-    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
-    text = re.sub(r"<[^>]+>", "", text)
-    return re.sub(r"[^\w一-鿿\- ]", "", text.strip().lower().replace(" ", "-"))
+    return re.sub(r"[^\w一-鿿\- ]", "", heading_text(title).lower().replace(" ", "-"))
+
+
+def section_id(title: str) -> str:
+    """Reproduce the docutils section id of a heading, as docutils make_id forms it.
+
+    Sphinx gives each section this id beside the myst anchor, so links may use either.
+    """
+    text = unicodedata.normalize("NFKD", heading_text(title).lower())
+    text = re.sub(
+        r"[^a-z0-9]+", "-", " ".join(text.encode("ascii", "ignore").decode().split())
+    )
+    return re.sub(r"^[-0-9]+|-+$", "", text)
 
 
 def table_cells(line: str) -> list[str]:
@@ -199,20 +248,39 @@ class Row:
 
 @dataclass
 class Page:
+    """What one document holds outside code fences.
+
+    Anchors are the myst heading anchors, labels and explicit ids, each of
+    which must be unique; aliases are docutils section ids that links also reach.
+    """
+
     path: str
     fences: list[tuple[str, str]] = field(default_factory=list)
     rows: dict[str, list[Row]] = field(default_factory=dict)
     anchors: list[str] = field(default_factory=list)
     links: list[tuple[int, str]] = field(default_factory=list)
+    aliases: list[str] = field(default_factory=list)
+    labels: list[str] = field(default_factory=list)
+    refs: list[tuple[int, str]] = field(default_factory=list)
+
+    @property
+    def targets(self) -> set[str]:
+        return {*self.anchors, *self.aliases}
 
 
 def parse_page(path: str, source: str) -> Page:
-    """Collect fenced blocks, table rows, anchors and links outside code fences."""
+    """Collect fenced blocks, table rows, anchors, links and {ref} roles outside code fences."""
     page = Page(path)
     seen: dict[str, int] = {}
     fence: str | None = None
     info = ""
+    indent = 0
     body: list[str] = []
+    # Fences open inside the current fence, each with whether MyST reads its
+    # body as Markdown; the outer fence is the first entry.
+    nested: list[tuple[str, bool]] = []
+    # Labels above this line with only blank lines or other labels between.
+    pending: list[str] = []
     # The header of the table whose body the next line may continue.
     header: tuple[str, ...] | None = None
     delimiter = False
@@ -228,24 +296,51 @@ def parse_page(path: str, source: str) -> Page:
             page.rows.setdefault(key, []).append(Row(row_header, tuple(cells)))
             last_key = key
 
-    lines = source.replace("\r\n", "\n").split("\n")
+    def add_markup(line: str, number: int) -> None:
+        """Record the explicit ids, links and {ref} roles of a Markdown line."""
+        page.anchors.extend(ID_RE.findall(line))
+        found = [a or b for a, b in LINK_RE.findall(line)]
+        if reference := REFERENCE_RE.match(line):
+            found.append(reference.group(1) or reference.group(2))
+        for link in [*found, *HREF_RE.findall(line)]:
+            page.links.append((number, link))
+        for role in REF_ROLE_RE.findall(line):
+            label = re.fullmatch(r"(?s).*<([^<>]+)>\s*", role)
+            page.refs.append((number, (label.group(1) if label else role).strip()))
+
+    def is_markdown(info: str) -> bool:
+        directive = re.match(r"\{([\w:-]+)\}", info)
+        return bool(directive) and directive.group(1) in MARKDOWN_DIRECTIVES
+
+    # Sphinx reads a UTF-8 file without its byte order mark.
+    lines = source.removeprefix("\ufeff").replace("\r\n", "\n").split("\n")
     for number, line in enumerate(lines, start=1):
         match = FENCE_RE.match(line)
         if fence is None:
             if match:
                 fence, info, body = match.group(1), match.group(2).strip(), []
-                header, last_key = None, ""
+                indent, nested = match.start(1), [(fence, is_markdown(info))]
+                header, last_key, pending = None, "", []
                 continue
+            target = MYST_TARGET_RE.match(line)
             heading = HEADING_RE.match(line)
             if heading:
                 slug = slugify(heading.group(2))
                 count = seen.get(slug, 0)
                 seen[slug] = count + 1
-                page.anchors.append(slug if count == 0 else f"{slug}-{count}")
-            target = MYST_TARGET_RE.match(line)
+                anchor = slug if count == 0 else f"{slug}-{count}"
+                # A label right above a heading of the same slug is one id.
+                if anchor not in pending:
+                    page.anchors.append(anchor)
+                if alias := section_id(heading.group(2)):
+                    page.aliases.append(alias)
             if target:
                 page.anchors.append(target.group(1))
-            page.anchors.extend(ID_RE.findall(line))
+                page.labels.append(target.group(1))
+                pending.append(target.group(1))
+            elif line.strip():
+                pending = []
+            add_markup(line, number)
             # A table is a row with a pipe above a delimiter row of as many
             # cells; its body runs to a line without a pipe or one that starts
             # another block. A piped row outside any table is a headerless row.
@@ -261,18 +356,34 @@ def parse_page(path: str, source: str) -> Page:
                 add_row(cells, ())
             else:
                 header, last_key = None, ""
-            for link in LINK_RE.findall(line):
-                page.links.append((number, link))
-        elif (
-            match
-            and match.group(1)[0] == fence[0]
-            and len(match.group(1)) >= len(fence)
-            and not match.group(2).strip()
-        ):
+            continue
+        # As in CommonMark, up to the opening fence's indentation is removed.
+        spaces = len(line) - len(line.lstrip(" "))
+        content = line[min(spaces, indent) :]
+        inner = FENCE_RE.match(content)
+        bare = inner is not None and not inner.group(2).strip()
+        # A bare fence as long as the outer one closes it, as CommonMark reads
+        # a fence body raw; nested fences only decide what MyST parses.
+        if bare and inner.group(1)[0] == fence[0] and len(inner.group(1)) >= len(fence):
             page.fences.append((info, "\n".join(body).rstrip("\n")))
             fence = None
-        else:
-            body.append(line)
+            continue
+        body.append(content)
+        top = nested[-1][0]
+        if (
+            len(nested) > 1
+            and bare
+            and inner.group(1)[0] == top[0]
+            and len(inner.group(1)) >= len(top)
+        ):
+            nested.pop()
+        elif inner and all(markdown for _, markdown in nested):
+            nested.append((inner.group(1), is_markdown(inner.group(2).strip())))
+        elif all(markdown for _, markdown in nested):
+            add_markup(content, number)
+            if target := MYST_TARGET_RE.match(content):
+                page.anchors.append(target.group(1))
+                page.labels.append(target.group(1))
     if fence is not None:
         page.fences.append((info, "\n".join(body).rstrip("\n")))
     return page
@@ -971,16 +1082,21 @@ def source_path(tree: Tree, target: str) -> str:
     return target
 
 
-def incoming_links(
-    tree: Tree, docs_root: str, named: list[str]
-) -> dict[str, dict[str, list[str]]]:
-    """Map Markdown pages, then fragments, to the head documents that link there.
+@dataclass
+class Incoming:
+    """What the head documents point at: links, by Markdown page, then fragment."""
+
+    links: dict[str, dict[str, list[str]]] = field(default_factory=dict)
+
+
+def incoming_links(tree: Tree, docs_root: str, named: list[str]) -> Incoming:
+    """Index the links of every head document.
 
     Links resolve from the linking document, so pages sharing a file name stay apart.
     """
     paths = list(dict.fromkeys([*named, *tree.documents(docs_root)]))
     tree.read_many(paths)
-    found: dict[str, dict[str, list[str]]] = {}
+    found = Incoming()
     for page in filter(None, map(tree.page, paths)):
         for _, link in page.links:
             resolved = link_target(page.path, link, docs_root)
@@ -988,7 +1104,7 @@ def incoming_links(
                 continue
             target = source_path(tree, resolved[0])
             if target.endswith(".md"):
-                users = found.setdefault(target, {}).setdefault(resolved[1], [])
+                users = found.links.setdefault(target, {}).setdefault(resolved[1], [])
                 users.append(page.path)
     return found
 
@@ -996,13 +1112,13 @@ def incoming_links(
 def check_anchors(
     base: Page | None,
     head: Page,
-    incoming: dict[str, dict[str, list[str]]],
+    incoming: Incoming,
     named: set[str],
     report: Report,
 ) -> None:
     """Check the anchors a page lost since the base and the links into the page."""
-    head_anchors = set(head.anchors)
-    linked = incoming.get(head.path, {})
+    head_anchors = head.targets
+    linked = incoming.links.get(head.path, {})
     lost = [
         anchor
         for anchor in dict.fromkeys(base.anchors if base else [])
@@ -1040,7 +1156,7 @@ def check_duplicate_anchors(page: Page, report: Report) -> None:
 
 
 def check_links(page: Page, tree: Tree, docs_root: str, report: Report) -> None:
-    anchors = set(page.anchors)
+    anchors = page.targets
     for number, link in page.links:
         where = f"{page.path} line {number}"
         resolved = link_target(page.path, link, docs_root)
@@ -1064,9 +1180,7 @@ def check_links(page: Page, tree: Tree, docs_root: str, report: Report) -> None:
         if target_page is None:
             report.fail(f"{where}: link target {target} does not exist")
         elif (
-            fragment
-            and target.endswith(".md")
-            and fragment not in set(target_page.anchors)
+            fragment and target.endswith(".md") and fragment not in target_page.targets
         ):
             report.fail(f"{where}: {target} has no anchor #{fragment}")
 
