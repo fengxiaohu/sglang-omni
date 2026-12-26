@@ -2004,6 +2004,7 @@ def test_broken_links_and_duplicate_anchors_fail_on_new_and_existing_subpages(
         "docs/model/setup.md line 3: link target docs/nowhere.md does not exist",
         f"{SUB} line {tuning.count(chr(10))}: link target docs/model/missing.md does not exist",
     ]
+    assert report.notes == [new_note("docs/model/setup.md")]
 
 
 def test_link_target_resolves_like_myst() -> None:
@@ -2112,3 +2113,295 @@ def test_property_links_resolve_like_a_segment_by_segment_resolver(seed: int) ->
         assert checker.link_target(source, link, root) == reference_target(
             root, source, link
         )
+
+
+NEW_SCENARIOS = {
+    "new page and unchanged subpage": (
+        {"docs/new.md": NEW},
+        ["docs/new.md", SUB],
+        [],
+        [],
+        [new_note("docs/new.md")],
+    ),
+    "new page and changed subpage command": (
+        {"docs/new.md": NEW, SUB: TUNING.replace("8000", "9000")},
+        ["docs/new.md", SUB],
+        ["fenced block changed (bash): serve --port 8000"],
+        [],
+        [new_note("docs/new.md")],
+    ),
+    "new page and changed subpage row": (
+        {"docs/new.md": NEW, SUB: TUNING.replace("`30`", "`20`")},
+        ["docs/new.md", SUB],
+        ["table row changed for `top_k` (default: `30` -> `20`)"],
+        [],
+        [new_note("docs/new.md")],
+    ),
+    "new page and lost linked subpage anchor": (
+        {"docs/new.md": NEW, SUB: TUNING.replace("## Form 3", "## Form three")},
+        ["docs/new.md", SUB],
+        [lost("form-3", "docs/other.md")],
+        [],
+        [new_note("docs/new.md")],
+    ),
+    "new page and broken subpage link": (
+        {"docs/new.md": NEW, SUB: TUNING + "\nSee [gone](gone.md).\n"},
+        ["docs/new.md", SUB],
+        [
+            f"{SUB} line {TUNING.count(chr(10)) + 2}: link target docs/model/gone.md does not exist"
+        ],
+        [],
+        [new_note("docs/new.md")],
+    ),
+    "existing page and new subpage": (
+        {
+            "docs/model.md": MODEL.split("```")[0],
+            "docs/model/setup.md": "# Setup\n\n```bash\nhf download demo/model\n```\n",
+        },
+        ["docs/model.md", "docs/model/setup.md"],
+        [],
+        [],
+        [new_note("docs/model/setup.md")],
+    ),
+    "existing page and changed subpage": (
+        {SUB: TUNING.replace("8000", "9000")},
+        ["docs/model.md", SUB],
+        ["fenced block changed (bash): serve --port 8000"],
+        [],
+        [],
+    ),
+    "existing and new subpages": (
+        {
+            "docs/new.md": NEW,
+            "docs/model.md": MODEL.split("```")[0],
+            "docs/model/setup.md": "# Setup\n\n```bash\nhf download demo/model\n```\n",
+            SUB: TUNING.replace("8000", "9000"),
+        },
+        [
+            "docs/new.md",
+            "docs/model.md",
+            SUB,
+            "docs/model/reference.md",
+            "docs/model/setup.md",
+        ],
+        ["fenced block changed (bash): serve --port 8000"],
+        [],
+        [new_note("docs/model/setup.md"), new_note("docs/new.md")],
+    ),
+    "every page new": (
+        {"docs/new.md": NEW, "docs/new/sub.md": "# Sub\n\n[x](#nowhere)\n"},
+        ["docs/new.md", "docs/new/sub.md"],
+        ["docs/new/sub.md line 3: link #nowhere has no target on the page"],
+        [],
+        [new_note("docs/new.md", False), new_note("docs/new/sub.md", False)],
+    ),
+    "existing subpage removed": (
+        {"docs/model/reference.md": None},
+        ["docs/model.md", "docs/model/reference.md"],
+        ["docs/model/reference.md does not exist at WORKTREE"],
+        ["fenced block removed (bash): curl localhost:8000/health"],
+        [],
+    ),
+    "existing page removed after its block moved": (
+        {
+            "docs/model.md": None,
+            SUB: TUNING + "\n```bash\nhf download demo/model\n```\n",
+        },
+        ["docs/model.md", SUB],
+        ["docs/model.md does not exist at WORKTREE"],
+        [],
+        [],
+    ),
+    "commands moved from a subpage into a new page": (
+        {
+            "docs/new.md": NEW + "\n" + REFERENCE.split("\n", 2)[2],
+            "docs/model/reference.md": "# Reference\n",
+        },
+        ["docs/new.md", "docs/model/reference.md"],
+        [],
+        [],
+        [new_note("docs/new.md")],
+    ),
+    "blocks of two existing pages merged on a new page": (
+        {
+            "docs/new.md": NEW
+            + "\n```bash\nhf download demo/model\nserve --port 8000\n```\n",
+            "docs/model.md": MODEL.split("```")[0],
+            SUB: TUNING.replace("```bash\nserve --port 8000\n```\n\n", ""),
+        },
+        ["docs/new.md", "docs/model.md", SUB],
+        [],
+        [
+            "2 fenced blocks merged into one, across docs/model.md, docs/model/tuning.md,"
+            " every line kept in order on each page (bash): hf download demo/model"
+        ],
+        [new_note("docs/new.md")],
+    ),
+}
+
+
+@pytest.mark.parametrize("name", NEW_SCENARIOS)
+def test_named_pages_are_compared_whichever_page_is_new(links: Path, name: str) -> None:
+    files, named, failures, warnings, notes = NEW_SCENARIOS[name]
+    write_files(links, files)
+    report = checker.run(links, "HEAD", checker.WORKTREE, named[0], named[1:], "docs")
+    assert_messages(report.failures, failures)
+    assert_messages(report.warnings, warnings)
+    assert report.notes == notes
+
+
+def test_a_changed_port_on_an_existing_subpage_of_a_new_page_exits_1(
+    links: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_files(links, {"docs/new.md": NEW, SUB: TUNING.replace("8000", "9000")})
+    argv = ["HEAD", "WORKTREE", "docs/new.md", SUB, "--repo", str(links)]
+    assert checker.main(argv) == 1
+    assert (
+        "FAIL: fenced block changed (bash): serve --port 8000"
+        in capsys.readouterr().out
+    )
+
+
+def test_results_do_not_depend_on_the_order_pages_are_named(links: Path) -> None:
+    files, named, *_ = NEW_SCENARIOS["existing and new subpages"]
+    write_files(links, {**files, "docs/model/reference.md": "# Reference\n"})
+    results = set()
+    orders = [
+        named,
+        named[::-1],
+        *(random.Random(seed).sample(named, len(named)) for seed in range(3)),
+    ]
+    for order in orders:
+        report = checker.run(
+            links, "HEAD", checker.WORKTREE, order[0], order[1:], "docs"
+        )
+        results.add(
+            (tuple(report.failures), tuple(report.warnings), tuple(report.notes))
+        )
+    assert len(results) == 1
+    failures, warnings, _ = results.pop()
+    assert len(failures) == 1 and warnings == (
+        "fenced block removed (bash): curl localhost:8000/health",
+    )
+
+
+def test_every_spelling_of_a_subpage_path_is_compared(links: Path) -> None:
+    write_files(links, {SUB: TUNING.replace("## Published", "## Renamed")})
+    for spelling in (
+        "docs\\model\\tuning.md",
+        ".\\docs\\model\\tuning.md",
+        "./docs/model/../model//tuning.md",
+    ):
+        report = checker.run(
+            links, "HEAD", checker.WORKTREE, "docs/model.md", [spelling], "docs"
+        )
+        assert report.failures == [lost("published", "docs/other.md")], spelling
+    # Naming a page twice compares it once.
+    report = checker.run(
+        links, "HEAD", checker.WORKTREE, SUB, [SUB, "./" + SUB], "docs"
+    )
+    assert report.failures == [lost("published", "docs/other.md")]
+    assert report.notes == []
+    for head in (checker.WORKTREE, "HEAD"):
+        report = checker.run(
+            links, "HEAD", head, "docs/model.md", ["docs/model/Tuning.md"], "docs"
+        )
+        assert report.failures == [f"docs/model/Tuning.md does not exist at {head}"]
+
+
+def test_an_invalid_revision_with_subpages_exits_2(
+    links: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for revisions in (["missing-base", "HEAD"], ["HEAD", "missing-head"]):
+        argv = [*revisions, "docs/new.md", SUB, "docs/model.md", "--repo", str(links)]
+        assert checker.main(argv) == 2
+        captured = capsys.readouterr()
+        assert captured.out == "" and "nothing was compared" in captured.err
+
+
+def test_git_calls_do_not_grow_with_the_number_of_documents(
+    links: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[list[str]] = []
+    real = subprocess.run
+
+    def counting(args: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        calls.append(args)
+        return real(args, **kwargs)
+
+    monkeypatch.setattr(checker.subprocess, "run", counting)
+    named = [
+        SUB,
+        "docs/model/reference.md",
+        "docs/qwen/tuning.md",
+        "docs/drama/tuning.md",
+    ]
+    report = checker.run(links, "HEAD", "HEAD", "docs/model.md", named, "docs")
+    assert report.failures == []
+    # Two revisions, one listing and one batch read for each revision.
+    assert len(calls) == 5, calls
+    calls.clear()
+    checker.run(links, "HEAD", checker.WORKTREE, "docs/model.md", named, "docs")
+    assert len(calls) == 2, calls
+
+
+@pytest.fixture(scope="module")
+def random_repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = tmp_path_factory.mktemp("random") / "repo"
+    for seed in range(4):
+        write_files(root, random_docs(seed)[1])
+    git(root, "init", "-q", "-b", "main")
+    git(root, "config", "core.autocrlf", "false")
+    commit_all(root, "base")
+    return root
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_property_breaking_one_anchor_fails_exactly_the_links_to_it(
+    random_repo: Path, seed: int
+) -> None:
+    root, files, links = random_docs(seed)
+    docs = sorted(files)
+    report = checker.run(random_repo, "HEAD", checker.WORKTREE, docs[0], docs[1:], root)
+    assert report.failures == [] and report.warnings == []
+    rng = random.Random(seed)
+    page, section = rng.choice(docs), rng.choice(SECTIONS)
+    anchor = section.lower()
+    resolved = [
+        (source, number, link)
+        for source, number, link, fenced in links
+        if not fenced and reference_target(root, source, link) == (page, anchor)
+    ]
+    users = sorted({source for source, _, _ in resolved} - {page})
+    write_files(random_repo, {page: files[page].replace(f"## {section}", "## Renamed")})
+    shuffled = rng.sample(docs, len(docs))
+    outcomes = []
+    try:
+        for named in ([page], docs, shuffled):
+            report = checker.run(
+                random_repo, "HEAD", checker.WORKTREE, named[0], named[1:], root
+            )
+            expected = [
+                f"{source} line {number}: "
+                + (
+                    f"link #{anchor} has no target on the page"
+                    if link.startswith("#")
+                    else f"{page} has no anchor #{anchor}"
+                )
+                for source, number, link in resolved
+                if source in named
+            ]
+            if users:
+                expected.append(
+                    f"{page}: anchor #{anchor} removed but linked from {', '.join(users)}"
+                )
+            elif resolved:
+                expected.append(
+                    f"{page}: anchor #{anchor} removed but the page still links to it"
+                )
+            assert sorted(report.failures) == sorted(expected), named
+            assert len(report.warnings) == (0 if resolved else 1)
+            outcomes.append((report.failures, report.warnings, report.notes))
+        assert outcomes[1] == outcomes[2]
+    finally:
+        write_files(random_repo, {page: files[page]})

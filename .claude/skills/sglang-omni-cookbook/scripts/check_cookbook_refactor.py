@@ -1023,52 +1023,39 @@ def run(
     docs_root: str,
 ) -> Report:
     report = Report()
-    page_path = repo_path(page_path)
-    extra = [repo_path(path) for path in extra]
+    # Pages are checked in path order, so the order they are named in does not matter.
+    paths = sorted({repo_path(path) for path in [page_path, *extra]})
     docs_root = repo_path(docs_root)
     base_tree, head_tree = Tree(repo, base_rev), Tree(repo, head_rev)
-    base_source = base_tree.read(page_path)
-    head_source = head_tree.read(page_path)
-    if head_source is None:
-        report.fail(f"{page_path} does not exist at {head_rev}")
-        return report
-    head = parse_page(page_path, head_source)
-    head_pages = [head]
-    for path in extra:
-        source = head_tree.read(path)
-        if source is None:
+    base_tree.read_many(paths)
+    incoming = incoming_links(head_tree, docs_root, paths)
+    base = {path: page for path in paths if (page := base_tree.page(path)) is not None}
+    head = {path: page for path in paths if (page := head_tree.page(path)) is not None}
+    for path in paths:
+        if path not in head:
             report.fail(f"{path} does not exist at {head_rev}")
-        else:
-            head_pages.append(parse_page(path, source))
-    named = {page.path for page in head_pages}
-    incoming = incoming_links(head_tree, docs_root, list(named))
-    old_pages: list[Page] = []
-    if base_source is None:
-        report.note(
-            f"{page_path} does not exist at {base_rev}; it is checked as a new page, "
-            "so only the link and duplicate anchor checks apply"
-        )
-    else:
-        base = parse_page(page_path, base_source)
-        # A named subpage that already existed contributes its base blocks and
-        # rows, so a changed copy on either page is compared, not added.
-        old_pages = [
-            parse_page(path, source)
-            for path in extra
-            if (source := base_tree.read(path)) is not None
-        ]
-        pooled = Page(page_path, rows={k: list(v) for k, v in base.rows.items()})
-        for old in old_pages:
+        elif path not in base:
+            report.note(
+                f"{path} does not exist at {base_rev}; it is checked as a new page, "
+                + (
+                    "so blocks and rows on it count as moved from the other named pages"
+                    if base
+                    else "so only the link and duplicate anchor checks apply"
+                )
+            )
+    if base:
+        # Every named page that already existed contributes its base blocks and
+        # rows, so a changed copy on any named page is compared, not added.
+        pooled = Page(paths[0])
+        for old in base.values():
             for key, rows in old.rows.items():
                 pooled.rows.setdefault(key, []).extend(rows)
-        compare_fences([base, *old_pages], head_pages, report)
-        compare_rows(pooled, head_pages, report)
-        old_pages.insert(0, base)
-    bases = {page.path: page for page in old_pages}
-    for page in head_pages:
-        check_anchors(bases.get(page.path), page, incoming, named, report)
+        compare_fences(list(base.values()), list(head.values()), report)
+        compare_rows(pooled, list(head.values()), report)
+    for path, page in head.items():
+        check_anchors(base.get(path), page, incoming, set(head), report)
     # Every head page is published, whether or not it existed at the base.
-    for page in head_pages:
+    for page in head.values():
         check_duplicate_anchors(page, report)
         check_links(page, head_tree, docs_root, report)
     return report
