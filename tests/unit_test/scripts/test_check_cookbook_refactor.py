@@ -2714,6 +2714,35 @@ def test_a_removed_label_that_ref_roles_use_fails(tmp_path: Path) -> None:
     ]
 
 
+def test_a_mixed_case_label_that_moved_is_not_lost(tmp_path: Path) -> None:
+    guide = "# Guide\n\n(Tuning-Knobs)=\n\n## Knobs\n"
+    root = committed_docs(
+        tmp_path,
+        {"docs/guide.md": guide, "docs/user.md": "See {ref}`Tuning-Knobs`.\n"},
+    )
+    write_files(
+        root,
+        {
+            "docs/guide.md": "# Guide\n\n## Knobs\n",
+            "docs/elsewhere.md": "(Tuning-Knobs)=\n\n## Moved\n",
+        },
+    )
+    report = check_worktree(root, "docs/guide.md")
+    assert report.failures == []
+    assert len(report.warnings) == 1
+
+
+def test_content_after_a_nested_fence_stays_in_the_outer_directive() -> None:
+    page = checker.parse_page(
+        "p.md",
+        "# Page\n\n````{tip}\n```bash\necho hi\n```\n## Not a heading\n"
+        "[after](a.md#after)\n````\n\n## Real\n",
+    )
+    assert page.anchors == ["page", "real"]
+    assert page.links == [(8, "a.md#after")]
+    assert [info for info, _ in page.fences] == ["{tip}"]
+
+
 LINK_FORMS = """# Page
 
 [titled](a.md#titled "Title") [single](a.md#single 'Title') [angle](<a b.md#angle>)
@@ -2875,7 +2904,9 @@ def test_a_partial_clone_without_the_page_objects_stops_the_check(
     )
     monkeypatch.setenv("GIT_NO_LAZY_FETCH", "1")
     argv = ["HEAD", "HEAD", "docs/model.md", SUB, "--repo", str(clone)]
-    assert_stopped(run_main(argv, capsys), "git cannot read its contents")
+    # Newer git reports the object as missing; older git, such as 2.43, makes
+    # the whole batch read fail. Either way nothing may be compared.
+    assert_stopped(run_main(argv, capsys), "cannot read")
 
 
 def test_a_docs_root_absent_at_the_head_stops_the_check(
