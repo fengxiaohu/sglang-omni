@@ -1544,6 +1544,15 @@ def test_cells_past_the_header_are_compared_by_position() -> None:
     assert len(report.failures) == 1 and "default:  -> 30" in report.failures[0]
 
 
+def test_a_row_without_a_name_keeps_the_pipes_in_its_cells() -> None:
+    # With no name column and an empty first cell, the row is named by its cells.
+    table = "| | Value |\n|---|---|\n| | \\|\\| |\n"
+    page = checker.parse_page("p.md", table)
+    assert list(page.rows) == ["\\|\\|"]
+    report = compare_tables(table, table.replace("\\|\\| |", "\\| |"))
+    assert report.warnings == ["table row removed:  | \\|\\|"]
+
+
 EMOTIONS = (
     "**Emotion**\n\n| Token | Description |\n|---|---|\n"
     "| `<\\|emotion:elation\\|>` | Elation / joy |\n"
