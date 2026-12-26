@@ -13,19 +13,28 @@ blocks and rows found there count as kept rather than removed:
     ... origin/main WORKTREE docs/cookbook/fishaudio_drama3.md \
         docs/cookbook/fishaudio_drama3/tuning.md docs/cookbook/fishaudio_drama3/reference.md
 
-The script compares the base and head versions of the page and reports:
+The script compares the base and head versions of every named page and reports:
 
 * fenced code blocks that changed (fail), were removed (warn) or were added
   (info). A block split into several blocks, or several blocks merged into
   one, is a warning only when the new blocks hold every line of the old ones
   exactly once and in the same order on each page; a block that gained, lost
-  or reordered a line is a changed block. A removed block whose place on the
-  page holds a new block of the same language was replaced (fail), however
-  little of it is left. A block that changed only in blank lines is a note;
+  or reordered a line is a changed block. Each page is first aligned with its
+  head version, so each copy of a repeated command keeps its own place; only
+  blocks that left their place are matched elsewhere, as moves. A removed
+  block whose place between kept blocks holds a new block of the same
+  language was replaced (fail), however little of it is left. When a copy
+  left its place and no new block took it, the copy is removed (warn), since
+  a move and a replacement cannot be told apart there. A block that changed
+  only in blank lines is a note;
 * table rows whose name matches but whose value cells changed (fail), rows
   whose description changed (warn) or changed only in spacing, markup or a
   trailing full stop (info), rows that disappeared (warn) and rows that
-  appeared (info). A row is named by its first Parameter, Option, Flag,
+  appeared (info). Rows are split into cells as the renderer splits them: a
+  pipe after a backslash, also inside a code span, stays in its cell and
+  compares as a plain pipe, outer pipes are optional, and a table needs a
+  delimiter row as wide as its header. A cell past the header is compared by
+  its position. A row is named by its first Parameter, Option, Flag,
   Argument, Name, Setting, Field, Environment variable or Factory arg column
   wherever that column sits, and otherwise by its first cell; a row whose name
   cell is empty belongs to the row above it. Names and value cells are
@@ -38,15 +47,18 @@ The script compares the base and head versions of the page and reports:
   that column held) or gained (info). A value column whose title changed in
   the same position is renamed (warn, once per table), and its cells are
   compared under the new title;
-* heading slugs and explicit id anchors that the head no longer defines
+* heading slugs and explicit id anchors that a named page no longer defines
   (warn), and among those the ones another document or the page itself still
-  links to (fail);
-* blocks and rows of a named subpage that existed at the base are compared
-  together with those of the page, so moving material between them is not a
-  change and changing it on either page is;
-* on the page and on every named subpage, new or not, anchors defined twice
-  and relative links whose file or fragment does not resolve (fail). Each of
-  these messages names the page.
+  links to (fail). Links are resolved from the document that holds them, with
+  ./, ../, a leading / for the docs root, percent escapes and x.html for x.md,
+  and are matched by the full target path, never by file name. Links inside
+  fenced code do not count;
+* blocks and rows of every named page that existed at the base are compared
+  together, whichever page is new, so moving material between them is not a
+  change and changing it on any of them is. Each new page gets a note;
+* on every named page, new or not, anchors defined twice and relative links
+  whose file or fragment does not resolve (fail). Each of these messages
+  names the page.
 
 Removed blocks and rows are warnings because a D8 refactor may delete a copy
 that a shared guide already owns. Confirm each one in the PR description.
@@ -54,6 +66,7 @@ The exit status is 1 when any check fails and 0 otherwise. It is 2, with
 nothing compared, when a revision is not a commit in the repository, for
 example a merge base that a shallow clone does not contain, or when git cannot
 read a file. A page that is absent at a valid base is checked as a new page.
+The results do not depend on the order the pages are named in.
 Only the standard library and git are used.
 """
 
