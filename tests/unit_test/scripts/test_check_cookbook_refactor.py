@@ -2405,3 +2405,17 @@ def test_property_breaking_one_anchor_fails_exactly_the_links_to_it(
         assert outcomes[1] == outcomes[2]
     finally:
         write_files(random_repo, {page: files[page]})
+
+
+def test_a_broken_link_into_a_named_page_is_reported_once(links: Path) -> None:
+    setup = "# Setup\n\n[a](tuning.md#never-there)\n"
+    other = LINKS["docs/other.md"] + "\n[n](model/tuning.md#never-there)\n"
+    write_files(links, {"docs/model/setup.md": setup, "docs/other.md": other})
+    named = ["docs/model/setup.md", SUB]
+    report = checker.run(links, "HEAD", checker.WORKTREE, named[0], named[1:], "docs")
+    # The named page's own link check reports its link; the incoming link
+    # check reports only the documents that are not named.
+    assert report.failures == [
+        f"{SUB}: inbound link to #never-there from docs/other.md has no target",
+        f"docs/model/setup.md line 3: {SUB} has no anchor #never-there",
+    ]
