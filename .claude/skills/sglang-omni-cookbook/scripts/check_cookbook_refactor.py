@@ -26,7 +26,8 @@ The script compares the base and head versions of every named page and reports:
   language was replaced (fail), however little of it is left. A block that
   moved, elsewhere on the page or to another named page, while a new block of
   the same language took its old place is a warning: the new block may
-  replace it. When a copy left its place and no new block took it, the copy
+  replace it (not for blocks merged into one, or a new block in another
+  language, which stay notes). When a copy left its place and no new block took it, the copy
   is removed (warn), since a move and a replacement cannot be told apart
   there. A block that changed only in blank lines is a note, except that a
   blank line directly after a line ending in a backslash ends the command, so
@@ -88,8 +89,12 @@ Not checked: prose; a parameter renamed in its name cell, which shows as a
 removed row next to an added one; a block whose language changed and nothing
 else; fences indented four or more spaces and tables or fences inside block
 quotes; table body lines without a pipe, which the renderer still treats as
-rows; and pages not named on the command line. Compare these in the rendered
-diff. Only the standard library and git are used.
+rows; label uses other than {ref} roles on one line, such as {numref}, {any}
+or a link to #label; setext headings, emphasis or entities in heading titles,
+a -1 suffix that collides with another heading, and letters docutils
+transliterates in section ids; links written inside inline code, which count
+as links; and pages not named on the command line. Compare these in the
+rendered diff. Only the standard library and git are used.
 """
 
 from __future__ import annotations
@@ -123,7 +128,10 @@ LINK_RE = re.compile(
     r"""\]\(\s*(?:<([^<>\n]*)>|([^)\s]+))(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)"""
 )
 # A link reference definition; [^note]: starts a footnote instead.
-REFERENCE_RE = re.compile(r"^ {0,3}\[(?!\^)[^\]]+\]:\s*(?:<([^<>\n]*)>|(\S+))")
+REFERENCE_RE = re.compile(
+    r"^ {0,3}\[(?!\^)[^\]]+\]:\s*(?:<([^<>\n]*)>|(\S+))"
+    r"(?:\s+(?:\"[^\"]*\"|'[^']*'|\([^)]*\)))?\s*$"
+)
 HREF_RE = re.compile(r"""<[a-zA-Z][^>]*\shref=["']([^"']+)["']""")
 REF_ROLE_RE = re.compile(r"\{(?:std:)?ref\}`([^`]+)`")
 # Directives whose body MyST parses as Markdown, so links in them are links.
@@ -1180,7 +1188,14 @@ def check_anchors(
     """Check the anchors a page lost since the base and the links into the page."""
     head_anchors = head.targets
     linked = incoming.links.get(head.path, {})
-    labels = {label.lower() for label in base.labels} if base else set()
+    # A label is lost when no head document defines it, even if a heading of
+    # the same name still gives the page that anchor: a {ref} needs the label.
+    lost_labels = {
+        label.lower(): label
+        for label in (base.labels if base else [])
+        if label.lower() not in incoming.labels
+    }
+    used = {key for key in lost_labels if incoming.refs.get(key)}
     lost = [
         anchor
         for anchor in dict.fromkeys(base.anchors if base else [])
@@ -1188,10 +1203,6 @@ def check_anchors(
     ]
     for anchor in lost:
         users = sorted(set(linked.get(anchor, [])) - {head.path})
-        # A label that another head document defines has moved, not gone.
-        label = anchor.lower()
-        gone = label in labels and label not in incoming.labels
-        referrers = sorted(set(incoming.refs.get(label, []))) if gone else []
         if users:
             report.fail(
                 f"{head.path}: anchor #{anchor} removed but linked from {', '.join(users)}"
@@ -1200,16 +1211,16 @@ def check_anchors(
             report.fail(
                 f"{head.path}: anchor #{anchor} removed but the page still links to it"
             )
-        if referrers:
-            report.fail(
-                f"{head.path}: label {anchor} removed but {{ref}} roles in "
-                f"{', '.join(referrers)} still use it"
-            )
-        elif not users and anchor not in linked:
+        elif anchor.lower() not in used:
             report.warn(
                 f"{head.path}: anchor #{anchor} no longer defined "
                 "(preserve it with <span id> if it was published)"
             )
+    for key in sorted(used):
+        report.fail(
+            f"{head.path}: label {lost_labels[key]} removed but {{ref}} roles in "
+            f"{', '.join(sorted(set(incoming.refs[key])))} still use it"
+        )
     # The link checks of the named pages already report their own broken links.
     for fragment, users in sorted(linked.items()):
         others = sorted(set(users) - named)

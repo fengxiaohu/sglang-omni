@@ -2714,6 +2714,30 @@ def test_a_removed_label_that_ref_roles_use_fails(tmp_path: Path) -> None:
     ]
 
 
+def test_a_label_removed_above_its_own_heading_fails_when_ref_roles_use_it(
+    tmp_path: Path,
+) -> None:
+    guide = "# Guide\n\n(services)=\n\n## Services\n\nSee {ref}`services`.\n"
+    root = committed_docs(tmp_path, {"docs/guide.md": guide})
+    write_files(root, {"docs/guide.md": guide.replace("(services)=\n\n", "")})
+    report = check_worktree(root, "docs/guide.md")
+    # The heading still gives the page the anchor, but a {ref} needs the label.
+    assert report.failures == [
+        "docs/guide.md: label services removed but {ref} roles in "
+        "docs/guide.md still use it"
+    ]
+    assert report.warnings == []
+
+
+def test_a_prose_line_like_a_reference_definition_is_not_a_link() -> None:
+    page = checker.parse_page(
+        "p.md",
+        "[Experimental]: this API may change.\n\n"
+        "[r]: a.md#plain\n[t]: a.md#titled \"Title\"\n[u]: <a b.md#angle> 'T'\n",
+    )
+    assert page.links == [(3, "a.md#plain"), (4, "a.md#titled"), (5, "a b.md#angle")]
+
+
 def test_a_mixed_case_label_that_moved_is_not_lost(tmp_path: Path) -> None:
     guide = "# Guide\n\n(Tuning-Knobs)=\n\n## Knobs\n"
     root = committed_docs(
