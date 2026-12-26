@@ -1343,3 +1343,239 @@ def test_property_a_split_may_span_the_page_and_a_subpage_in_any_order() -> None
                     assert report.warnings[0].startswith(
                         f"fenced block split into {len(pieces)} blocks"
                     )
+
+
+# Escaped pipes and table cells
+
+PIPE_TABLE = "| Parameter | Type | Default |\n| --- | --- | --- |\n| mode | str \\| None | 30 |\n"
+
+
+def compare_tables(base_source: str, head_source: str) -> checker.Report:
+    report = checker.Report()
+    base = checker.parse_page("p.md", base_source)
+    checker.compare_rows(base, [checker.parse_page("p.md", head_source)], report)
+    return report
+
+
+def rendered_cells(source: str) -> list[tuple[str, ...]]:
+    """Return each body row cut or padded to its header, as the renderer shows it."""
+    page = checker.parse_page("p.md", source)
+    return [
+        tuple((list(row.cells) + [""] * len(row.header))[: len(row.header)])
+        for rows in page.rows.values()
+        for row in rows
+    ]
+
+
+def test_an_escaped_pipe_keeps_the_changed_default_in_its_column() -> None:
+    page = checker.parse_page("p.md", PIPE_TABLE)
+    assert page.rows["mode"][0].cells == ("mode", "str | None", "30")
+    report = compare_tables(PIPE_TABLE, PIPE_TABLE.replace("| 30 |", "| 20 |"))
+    assert report.failures == [
+        "table row changed for mode (default: 30 -> 20):"
+        "\n      - mode | str \\| None | 30\n      + mode | str \\| None | 20"
+    ]
+    assert report.warnings == [] and report.notes == []
+    assert compare_tables(PIPE_TABLE, PIPE_TABLE).failures == []
+
+
+def test_main_exits_1_on_a_default_changed_beside_an_escaped_pipe(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    page = repo / "docs" / "cookbook" / "pipes.md"
+    page.write_text("# Pipes\n\n" + PIPE_TABLE, encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "pipes")
+    argv = ["HEAD", checker.WORKTREE, "docs/cookbook/pipes.md", "--repo", str(repo)]
+    assert checker.main(argv) == 0
+    page.write_text("# Pipes\n\n" + PIPE_TABLE.replace("| 30 |", "| 20 |"), "utf-8")
+    capsys.readouterr()
+    assert checker.main(argv) == 1
+    out = capsys.readouterr().out
+    assert "FAIL: table row changed for mode (default: 30 -> 20)" in out
+    assert "1 failure(s), 0 warning(s), 0 note(s)" in out
+
+
+# Each row sits under the header | A | B | and expects the cells markdown-it
+# renders: a pipe after any number of backslashes stays in its cell and loses
+# one backslash, and a code span does not protect an unescaped pipe.
+@pytest.mark.parametrize(
+    "row, cells",
+    [
+        ("| a \\| b | c |", ("a | b", "c")),
+        ("| a\\|b\\|c | d \\| e |", ("a|b|c", "d | e")),
+        ("| a\\\\|b | c |", ("a\\|b", "c")),
+        ("| a\\\\\\|b | c |", ("a\\\\|b", "c")),
+        ("| a\\\\ | c |", ("a\\\\", "c")),
+        ("| `<\\|x\\|>` | c |", ("`<|x|>`", "c")),
+        ("| `a|b` | c |", ("`a", "b`")),
+        ("| ``a|b`` | c |", ("``a", "b``")),
+        ("| a | b \\|", ("a", "b |")),
+        ("a | b", ("a", "b")),
+        ("| a | b", ("a", "b")),
+        ("a | b |", ("a", "b")),
+        ("|| b |", ("", "b")),
+        ("| a | b | c |", ("a", "b")),
+        ("| a |", ("a", "")),
+    ],
+)
+def test_table_cells_follow_the_renderer(row: str, cells: tuple[str, ...]) -> None:
+    assert rendered_cells(f"| A | B |\n|---|---|\n{row}\n") == [cells]
+
+
+def test_tables_without_outer_pipes_are_compared() -> None:
+    bare = "Parameter | Type | Default\n:-- | --- | --:\nmode | str \\| None | 30\n"
+    assert rendered_cells(bare) == [("mode", "str | None", "30")]
+    report = compare_tables(PIPE_TABLE, bare)
+    assert report.failures == [] and report.warnings == [] and report.notes == []
+    report = compare_tables(bare, bare.replace("| 30", "| 20"))
+    assert len(report.failures) == 1
+    assert "mode (default: 30 -> 20)" in report.failures[0]
+
+
+def test_a_table_needs_a_delimiter_row_as_wide_as_its_header() -> None:
+    # The renderer shows neither as a table, so the rows have no header.
+    for source in (
+        "| A | B | C |\n|---|---|\n| a | b | c |\n",
+        "| A |\n-\n| a |\n",
+    ):
+        page = checker.parse_page("p.md", source)
+        assert all(not row.header for rows in page.rows.values() for row in rows)
+    # A one-dash delimiter is enough when the row has a pipe.
+    assert rendered_cells("| A | B |\n|-|-|\n| a | b |\n") == [("a", "b")]
+    # Text right after a table without a blank line is still a row.
+    source = "| A | B |\n|---|---|\n| a | b |\nc | d\n# Next | heading\n"
+    assert rendered_cells(source) == [("a", "b"), ("c", "d")]
+
+
+def test_escaped_pipes_in_titles_keys_types_and_defaults() -> None:
+    table = (
+        "| Option \\| alias | Type \\| kind | Default |\n|---|---|---|\n"
+        '| `a\\|b` | int \\| str \\| None | `"x\\|y"` |\n'
+        "| `c` | bool | `true \\| false` |\n"
+    )
+    page = checker.parse_page("p.md", table)
+    assert list(page.rows) == ["`a|b`", "`c`"]
+    assert page.rows["`a|b`"][0].header == ("Option | alias", "Type | kind", "Default")
+    assert page.rows["`a|b`"][0].cells == ("`a|b`", "int | str | None", '`"x|y"`')
+    assert compare_tables(table, table).failures == []
+    report = compare_tables(table, table.replace('"x\\|y"', '"x\\|z"'))
+    assert report.failures == [
+        'table row changed for `a|b` (default: `"x|y"` -> `"x|z"`):'
+        '\n      - `a\\|b` | int \\| str \\| None | `"x\\|y"`'
+        '\n      + `a\\|b` | int \\| str \\| None | `"x\\|z"`'
+    ]
+    report = compare_tables(table, table.replace("int \\| str \\| None", "int \\| str"))
+    assert len(report.failures) == 1
+    assert "type | kind: int | str | None -> int | str" in report.failures[0]
+    report = compare_tables(table, table.replace("true \\| false", "true"))
+    assert len(report.failures) == 1 and "`c` (default:" in report.failures[0]
+
+
+def test_only_escaping_or_markup_around_an_escaped_pipe_is_not_a_failure() -> None:
+    for head in (
+        PIPE_TABLE.replace("str \\| None", "`str \\| None`"),
+        PIPE_TABLE.replace("str \\| None", "str  \\|  None"),
+        PIPE_TABLE.replace("| mode |", "| **mode** |"),
+    ):
+        report = compare_tables(PIPE_TABLE, head)
+        assert report.failures == [] and report.warnings == [], head
+
+
+def test_an_unescaped_pipe_in_a_code_span_shifts_the_cells() -> None:
+    base = "| Token | Type | Default |\n|---|---|---|\n| `<\\|x\\|>` | str | 30 |\n"
+    head = base.replace("`<\\|x\\|>`", "`<|x|>`")
+    report = compare_tables(base, head)
+    # The renderer splits the code span, so the published row loses its default.
+    assert report.warnings == ["table row removed: `<\\|x\\|>` | str | 30"]
+    assert report.notes == ["table row added: `< | x | >` | str | 30"]
+
+
+def test_escaped_pipe_tables_keep_grouped_rows_and_columns() -> None:
+    table = (
+        "| Parameter | Type | Default | Description |\n|---|---|---|---|\n"
+        "| `mode` | str \\| None | 30 | Mode |\n"
+        "| | int \\| None | 8 | Grouped |\n"
+        "| `size` |  | 1 \\| 2 | Size |\n"
+    )
+    page = checker.parse_page("p.md", table)
+    assert [len(page.rows[key]) for key in ("`mode`", "`size`")] == [2, 1]
+    assert page.rows["`size`"][0].cells == ("`size`", "", "1 | 2", "Size")
+    report = compare_tables(table, table.replace("| 8 |", "| 9 |"))
+    assert len(report.failures) == 1
+    assert "`mode` (default: 8 -> 9)" in report.failures[0]
+    # Reordered columns compare by title.
+    moved = (
+        "| Default | Description | Parameter | Type |\n|---|---|---|---|\n"
+        "| 30 | Mode | `mode` | str \\| None |\n"
+        "| 8 | Grouped | | int \\| None |\n"
+        "| 1 \\| 2 | Size | `size` |  |\n"
+    )
+    report = compare_tables(table, moved)
+    assert report.failures == [] and report.warnings == [] and report.notes == []
+    # A renamed value column is still compared, under its new title.
+    renamed = table.replace("| Default |", "| Value |")
+    report = compare_tables(table, renamed.replace("1 \\| 2", "1 \\| 3"))
+    assert len(report.failures) == 1
+    assert "`size` (default (now value): 1 | 2 -> 1 | 3)" in report.failures[0]
+    assert len(report.warnings) == 1 and "renamed to Value" in report.warnings[0]
+    # Swapped Type and Default titles above the same cells fail.
+    swapped = table.replace("| Type | Default |", "| Default | Type |")
+    report = compare_tables(table, swapped)
+    assert len(report.failures) == 3
+    assert "type: str | None -> 30; default: 30 -> str | None" in report.failures[0]
+
+
+def test_cells_past_the_header_are_compared_by_position() -> None:
+    # The renderer drops the fourth cell, but a change to it still fails.
+    wide = "| Parameter | Type | Default |\n|---|---|---|\n| mode | str | None | 30 |\n"
+    assert compare_tables(wide, wide).failures == []
+    report = compare_tables(wide, wide.replace("| 30 |", "| 20 |"))
+    assert len(report.failures) == 1
+    assert "mode (column 4: 30 -> 20)" in report.failures[0]
+    # Losing the escape moves the default out of its column.
+    report = compare_tables(PIPE_TABLE, wide)
+    assert len(report.failures) == 1
+    assert "type: str | None -> str; default: 30 -> None" in report.failures[0]
+    assert report.notes[-1].startswith("table column column 4 added")
+    # A short row reads its missing cells as empty, as the renderer shows them.
+    short = "| Parameter | Type | Default |\n|---|---|---|\n| mode | str |\n"
+    report = compare_tables(short, short.replace("| str |", "| str | 30 |"))
+    assert len(report.failures) == 1 and "default:  -> 30" in report.failures[0]
+
+
+EMOTIONS = (
+    "**Emotion**\n\n| Token | Description |\n|---|---|\n"
+    "| `<\\|emotion:elation\\|>` | Elation / joy |\n"
+    "| `<\\|emotion:amusement\\|>` | Amusement / playful laughter |\n"
+    "| `<\\|emotion:pride\\|>` | Pride / confidence |\n"
+)
+
+
+def test_an_unchanged_escaped_pipe_table_has_no_findings() -> None:
+    page = checker.parse_page("p.md", EMOTIONS)
+    assert list(page.rows) == [
+        "`<|emotion:elation|>`",
+        "`<|emotion:amusement|>`",
+        "`<|emotion:pride|>`",
+    ]
+    report = compare_tables(EMOTIONS, EMOTIONS)
+    assert report.failures == [] and report.warnings == [] and report.notes == []
+    report = compare_tables(EMOTIONS, EMOTIONS.replace("amusement", "amused"))
+    assert report.failures == []
+    assert report.warnings == [
+        "table row removed: `<\\|emotion:amusement\\|>` | Amusement / playful laughter"
+    ]
+    assert report.notes == [
+        "table row added: `<\\|emotion:amused\\|>` | Amusement / playful laughter"
+    ]
+    sounds = (
+        "| Token | Description | Suggested onomatopoeia |\n|---|---|---|\n"
+        "| `<\\|sfx:cough\\|>` | Cough | Ahem |\n| `<\\|sfx:sigh\\|>` | Sigh | Uh |\n"
+    )
+    assert compare_tables(sounds, sounds).failures == []
+    report = compare_tables(sounds, sounds.replace("Ahem", "Ahh"))
+    assert len(report.failures) == 1
+    assert report.failures[0].startswith(
+        "table row changed for `<|sfx:cough|>` (suggested onomatopoeia: Ahem -> Ahh)"
+    )

@@ -74,7 +74,11 @@ WORKTREE = "WORKTREE"
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 HEADING_RE = re.compile(r"^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
 TABLE_ROW_RE = re.compile(r"^\s*\|.*\|\s*$")
-TABLE_SEPARATOR_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
+TABLE_SEPARATOR_RE = re.compile(r"^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$")
+# Lines that end a table body, as markdown-it ends one: a block quote, list
+# item or heading. A fence ends it too and is handled before tables.
+TABLE_END_RE = re.compile(r"^ {0,3}(>|[-+*]\s|\d{1,9}[.)]\s|#{1,6}(\s|$))")
+CELL_SPLIT_RE = re.compile(r"(?<!\\)\|")
 ID_RE = re.compile(r"""<[a-zA-Z][^>]*\sid=["']([^"']+)["']""")
 MYST_TARGET_RE = re.compile(r"^\(([^)\s]+)\)=\s*$")
 LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
@@ -141,6 +145,32 @@ def slugify(title: str) -> str:
     return re.sub(r"[^\w一-鿿\- ]", "", text.strip().lower().replace(" ", "-"))
 
 
+def table_cells(line: str) -> list[str]:
+    """Split a table row as markdown-it does: a pipe after a backslash stays in its cell.
+
+    The backslash is dropped, so a cell holds the pipe the rendered table shows.
+    """
+    cells = CELL_SPLIT_RE.split(line.strip())
+    if cells[0] == "":
+        del cells[0]
+    if cells and cells[-1] == "":
+        cells.pop()
+    return [cell.replace("\\|", "|").strip() for cell in cells]
+
+
+def delimiter_width(line: str) -> int:
+    """Return the column count of a table delimiter row such as |---|:-:|, else 0."""
+    text = line.strip()
+    if len(text) < 2 or not TABLE_SEPARATOR_RE.match(text) or re.match(r"-\s", text):
+        return 0
+    return sum(1 for part in text.split("|") if part.strip())
+
+
+def cell_text(cells: tuple[str, ...] | list[str]) -> str:
+    """Join cells into a Markdown row, escaping the pipes inside them."""
+    return " | ".join(cell.replace("|", "\\|") for cell in cells)
+
+
 @dataclass(frozen=True)
 class Row:
     """One table body row and the header of the table it belongs to."""
@@ -150,7 +180,7 @@ class Row:
 
     @property
     def text(self) -> str:
-        return " | ".join(self.cells)
+        return cell_text(self.cells)
 
 
 @dataclass
@@ -169,9 +199,9 @@ def parse_page(path: str, source: str) -> Page:
     fence: str | None = None
     info = ""
     body: list[str] = []
-    header: tuple[str, ...] = ()
-    pending: list[str] | None = None
-    in_table = False
+    # The header of the table whose body the next line may continue.
+    header: tuple[str, ...] | None = None
+    delimiter = False
     last_key = ""
 
     def add_row(cells: list[str], row_header: tuple[str, ...]) -> None:
@@ -179,20 +209,18 @@ def parse_page(path: str, source: str) -> Page:
         index = key_index(row_header)
         # A row with an empty key cell continues the group of the row above it.
         key = (cells[index] if index < len(cells) else "") or last_key
-        key = key or " | ".join(cells).strip(" |")
+        key = key or cell_text([cell for cell in cells if cell])
         if key:
             page.rows.setdefault(key, []).append(Row(row_header, tuple(cells)))
             last_key = key
 
-    for number, line in enumerate(source.replace("\r\n", "\n").split("\n"), start=1):
+    lines = source.replace("\r\n", "\n").split("\n")
+    for number, line in enumerate(lines, start=1):
         match = FENCE_RE.match(line)
-        if fence is None and not TABLE_ROW_RE.match(line):
-            if pending is not None:
-                add_row(pending, ())
-            header, pending, in_table, last_key = (), None, False, ""
         if fence is None:
             if match:
                 fence, info, body = match.group(1), match.group(2).strip(), []
+                header, last_key = None, ""
                 continue
             heading = HEADING_RE.match(line)
             if heading:
@@ -204,21 +232,21 @@ def parse_page(path: str, source: str) -> Page:
             if target:
                 page.anchors.append(target.group(1))
             page.anchors.extend(ID_RE.findall(line))
-            if TABLE_ROW_RE.match(line):
-                if TABLE_SEPARATOR_RE.match(line):
-                    if pending is not None:
-                        header, pending = tuple(pending), None
-                else:
-                    cells = [
-                        cell.strip() for cell in line.strip().strip("|").split("|")
-                    ]
-                    if not in_table:
-                        pending, in_table = cells, True
-                    else:
-                        if pending is not None:
-                            add_row(pending, ())
-                            pending = None
-                        add_row(cells, header)
+            # A table is a row with a pipe above a delimiter row of as many
+            # cells; its body runs to a line without a pipe or one that starts
+            # another block. A piped row outside any table is a headerless row.
+            cells = table_cells(line) if "|" in line else []
+            following = lines[number] if number < len(lines) else ""
+            if delimiter:
+                delimiter = False
+            elif header is not None and "|" in line and not TABLE_END_RE.match(line):
+                add_row(cells, header)
+            elif cells and len(cells) == delimiter_width(following):
+                header, delimiter, last_key = tuple(cells), True, ""
+            elif TABLE_ROW_RE.match(line) and not delimiter_width(line):
+                add_row(cells, ())
+            else:
+                header, last_key = None, ""
             for link in LINK_RE.findall(line):
                 page.links.append((number, link))
         elif (
@@ -233,8 +261,6 @@ def parse_page(path: str, source: str) -> Page:
             body.append(line)
     if fence is not None:
         page.fences.append((info, "\n".join(body).rstrip("\n")))
-    elif pending is not None:
-        add_row(pending, ())
     return page
 
 
@@ -633,13 +659,14 @@ def compare_fences(
 
 
 def column_names(row: Row) -> list[str]:
-    """Name each cell of a row by its column title, so tables compare by column."""
-    if not row.header:
-        return [f"column {index}" for index in range(1, len(row.cells) + 1)]
+    """Name each cell of a row by its column title, so tables compare by column.
+
+    A cell past the header, which the renderer drops, is named by its position.
+    """
     names: list[str] = []
     counts: dict[str, int] = {}
-    for index, title in enumerate(row.header, start=1):
-        name = title_name(title)
+    for index in range(1, max(len(row.header), len(row.cells)) + 1):
+        name = title_name(row.header[index - 1]) if index <= len(row.header) else ""
         if name in PROSE_COLUMNS:
             name = "description"
         name = name or f"column {index}"
@@ -706,8 +733,8 @@ def cell_changes(row: Row, other: Row) -> tuple[list[str], list[str], list[str]]
 
 
 def column_titles(row: Row) -> dict[str, str]:
-    titles = row.header or tuple(column_names(row))
-    return dict(zip(column_names(row), titles))
+    names = column_names(row)
+    return dict(zip(names, (*row.header, *names[len(row.header) :])))
 
 
 def report_columns(
@@ -720,7 +747,7 @@ def report_columns(
     for (header, old, new), count in renamed.items():
         report.warn(
             f"table column {old} renamed to {new} in the table headed "
-            f"{' | '.join(header)} ({count} matched row(s)); its values were compared "
+            f"{cell_text(header)} ({count} matched row(s)); its values were compared "
             "under the new title; confirm the new title means the same"
         )
     for (header, title), cells in dropped.items():
@@ -728,13 +755,13 @@ def report_columns(
         shown = ", ".join(values[:6]) + (", ..." if len(values) > 6 else "")
         report.warn(
             f"table column {title} dropped from the table headed "
-            f"{' | '.join(header)} ({len(cells)} matched row(s); values: "
+            f"{cell_text(header)} ({len(cells)} matched row(s); values: "
             f"{shown or 'none'}); confirm each value is still stated or no longer applies"
         )
     for (header, title), count in added.items():
         report.note(
             f"table column {title} added to the table headed "
-            f"{' | '.join(header)} ({count} matched row(s))"
+            f"{cell_text(header)} ({count} matched row(s))"
         )
 
 
@@ -789,8 +816,8 @@ def compare_rows(base: Page, head_pages: list[Page], report: Report) -> None:
             rows_diff = f"\n      - {row.text}\n      + {other.text}"
             if row.header != other.header:
                 rows_diff = (
-                    f"\n      - {' | '.join(row.header)}: {row.text}"
-                    f"\n      + {' | '.join(other.header)}: {other.text}"
+                    f"\n      - {cell_text(row.header)}: {row.text}"
+                    f"\n      + {cell_text(other.header)}: {other.text}"
                 )
             if values:
                 report.fail(
