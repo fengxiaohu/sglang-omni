@@ -1579,3 +1579,168 @@ def test_an_unchanged_escaped_pipe_table_has_no_findings() -> None:
     assert report.failures[0].startswith(
         "table row changed for `<|sfx:cough|>` (suggested onomatopoeia: Ahem -> Ahh)"
     )
+
+
+KEY_TITLES = ("Parameter", "Option", "Name", "Flag")
+VALUE_TITLES = ("Type", "Default", "Range", "Unit", "Allowed a|b")
+VALUES = ("30", "0.8", "str | None", "int | list[int]", "<|a|>", "a|b|c", "auto", "")
+
+
+SEEDS = 60
+
+
+def random_table(rng: random.Random) -> tuple[list[str], list[list[str]]]:
+    """Return column titles and rows; a grouped row has an empty key cell."""
+    titles = [rng.choice(KEY_TITLES), *rng.sample(VALUE_TITLES, rng.randint(1, 3))]
+    if rng.random() < 0.5:
+        titles.append("Description")
+    rng.shuffle(titles)
+    rows = []
+    for number in range(rng.randint(1, 5)):
+        for grouped in range(rng.choice((1, 1, 2, 3))):
+            key = "" if grouped else rng.choice((f"k{number}", f"k{number}|x"))
+            rows.append(
+                [
+                    (
+                        key
+                        if title in KEY_TITLES
+                        else (
+                            f"Text {rng.randint(0, 3)}"
+                            if title == "Description"
+                            else rng.choice(VALUES)
+                        )
+                    )
+                    for title in titles
+                ]
+            )
+    return titles, rows
+
+
+def table_markdown(
+    titles: list[str], rows: list[list[str]], seed: int
+) -> tuple[str, list[list[str]]]:
+    """Write the table with random markup, spacing and outer pipes.
+
+    Return the Markdown and the cells the renderer shows, computed from the data.
+    """
+    rng = random.Random(seed)
+    lines, shown = [], []
+    for number, row in enumerate([titles, None, *rows]):
+        lead, trail = rng.random() < 0.7, rng.random() < 0.7
+        if row is None:
+            marks = [rng.choice(("---", ":--", "--:", ":-:", "-")) for _ in titles]
+            if not lead:
+                marks = ["---" if mark == "-" else mark for mark in marks]
+            cells = marks
+        else:
+            cells, written = [], []
+            for cell in row:
+                markup, pad = rng.random(), " " * rng.randint(0, 2)
+                if cell and number and markup < 0.3:
+                    cell = f"`{cell}`"
+                elif cell and number and markup < 0.45:
+                    cell = f"**{cell}**"
+                cells.append(cell)
+                written.append(pad + cell.replace("|", "\\|") + pad)
+            if number:
+                shown.append(cells)
+            cells = written
+        # An empty first or last cell needs its outer pipe, or it is not a cell.
+        lead = lead or not cells[0].strip()
+        trail = trail or not cells[-1].strip()
+        lines.append(
+            ("| " if lead else "") + " | ".join(cells) + (" |" if trail else "")
+        )
+    return "\n".join(lines) + "\n", shown
+
+
+def value_titles(titles: list[str]) -> list[str]:
+    return [t for t in titles if t not in KEY_TITLES and t != "Description"]
+
+
+def check_random_tables_keep_cells_under_their_headers(seed: int) -> None:
+    rng = random.Random(seed)
+    titles, rows = random_table(rng)
+    source, shown = table_markdown(titles, rows, seed)
+    page = checker.parse_page("p.md", source)
+    parsed = [row for group in page.rows.values() for row in group]
+    # Groups are contiguous and keys distinct, so page order is generation order.
+    assert [row.cells for row in parsed] == [tuple(cells) for cells in shown], source
+    assert all(row.header == tuple(titles) for row in parsed), source
+    key = titles.index(next(t for t in titles if t in KEY_TITLES))
+    assert list(page.rows) == [cells[key] for cells in shown if cells[key]], source
+    # Other markup, spacing and outer pipes are layout only.
+    report = compare_tables(source, table_markdown(titles, rows, seed + 1000)[0])
+    assert report.failures == [] and report.warnings == [], source
+    # Reordered columns are compared by title.
+    order = rng.sample(range(len(titles)), len(titles))
+    moved = table_markdown(
+        [titles[i] for i in order], [[row[i] for i in order] for row in rows], seed
+    )[0]
+    report = compare_tables(source, moved)
+    assert report.failures == [] and report.warnings == [], moved
+
+
+def test_random_tables_keep_cells_under_their_headers() -> None:
+    for seed in range(SEEDS):
+        check_random_tables_keep_cells_under_their_headers(seed)
+
+
+def check_random_tables_fail_on_one_changed_value(seed: int) -> None:
+    rng = random.Random(seed)
+    titles, rows = random_table(rng)
+    source = table_markdown(titles, rows, seed)[0]
+    title = rng.choice(value_titles(titles))
+    column = titles.index(title)
+    # Grouped rows, with an empty key cell, are picked as often as named ones.
+    row = rng.choice(rows)
+    old = row[column]
+    changed = [list(cells) for cells in rows]
+    changed[rows.index(row)][column] = rng.choice([v for v in VALUES if v != old])
+    report = compare_tables(source, table_markdown(titles, changed, seed)[0])
+    assert len(report.failures) == 1, source
+    assert f"{checker.title_name(title)}: " in report.failures[0]
+    assert report.warnings == []
+    # A value column renamed in place is still compared, under its new title.
+    # Rows of one group are then paired by fewest value changes, which can
+    # report a description against the other row of the pair.
+    renamed = [("Value" if t == title else t) for t in titles]
+    report = compare_tables(source, table_markdown(renamed, changed, seed)[0])
+    assert len(report.failures) == 1, source
+    assert f"{checker.title_name(title)} (now value): " in report.failures[0]
+    assert "renamed to Value" in report.warnings[-1]
+    report = compare_tables(source, table_markdown(renamed, rows, seed)[0])
+    assert report.failures == [] and len(report.warnings) == 1
+
+
+def test_random_tables_fail_on_one_changed_value() -> None:
+    for seed in range(SEEDS):
+        check_random_tables_fail_on_one_changed_value(seed)
+
+
+def check_random_tables_fail_when_two_titles_swap(seed: int) -> None:
+    rng = random.Random(seed)
+    titles, rows = random_table(rng)
+    if len(titles) < 3:
+        titles, rows = titles + ["Description"], [row + ["Text"] for row in rows]
+    first, second = rng.sample([t for t in titles if t not in KEY_TITLES], 2)
+    swapped = [second if t == first else first if t == second else t for t in titles]
+    source = table_markdown(titles, rows, seed)[0]
+    report = compare_tables(source, table_markdown(swapped, rows, seed)[0])
+    # The reference: some group no longer holds the same title and value pairs.
+    key = titles.index(next(t for t in titles if t in KEY_TITLES))
+
+    def groups(header: list[str]) -> dict[str, list[list[tuple[str, str]]]]:
+        found: dict[str, list[list[tuple[str, str]]]] = {}
+        name = ""
+        for cells in rows:
+            name = cells[key] or name
+            found.setdefault(name, []).append(sorted(zip(header, cells)))
+        return {name: sorted(pairs) for name, pairs in found.items()}
+
+    assert bool(report.failures) == (groups(titles) != groups(swapped)), source
+
+
+def test_random_tables_fail_when_two_titles_swap() -> None:
+    for seed in range(SEEDS):
+        check_random_tables_fail_when_two_titles_swap(seed)
