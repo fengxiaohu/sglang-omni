@@ -2686,6 +2686,34 @@ def test_ref_roles_are_collected_outside_code_fences() -> None:
     assert page.refs == [(1, "setup-label"), (1, "plain-label"), (8, "noted-label")]
 
 
+def test_a_removed_label_that_ref_roles_use_fails(tmp_path: Path) -> None:
+    guide = "# Guide\n\n(realtime-label)=\n\n## Realtime\n\nText.\n"
+    root = committed_docs(
+        tmp_path,
+        {
+            "docs/guide.md": guide,
+            "docs/user.md": "See {ref}`realtime <realtime-label>`.\n",
+            "docs/plain.md": "See {ref}`realtime-label`.\n",
+        },
+    )
+    write_files(
+        root, {"docs/guide.md": guide.replace("(realtime-label)=", "(renamed)=")}
+    )
+    report = check_worktree(root, "docs/guide.md")
+    assert report.failures == [
+        "docs/guide.md: label realtime-label removed but {ref} roles in "
+        "docs/plain.md, docs/user.md still use it"
+    ]
+    # Labels are global, so a label that moved to another document still resolves.
+    write_files(root, {"docs/elsewhere.md": "(realtime-label)=\n\n## Moved\n"})
+    report = check_worktree(root, "docs/guide.md")
+    assert report.failures == []
+    assert report.warnings == [
+        "docs/guide.md: anchor #realtime-label no longer defined "
+        "(preserve it with <span id> if it was published)"
+    ]
+
+
 LINK_FORMS = """# Page
 
 [titled](a.md#titled "Title") [single](a.md#single 'Title') [angle](<a b.md#angle>)

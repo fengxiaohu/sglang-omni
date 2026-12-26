@@ -1084,13 +1084,18 @@ def source_path(tree: Tree, target: str) -> str:
 
 @dataclass
 class Incoming:
-    """What the head documents point at: links, by Markdown page, then fragment."""
+    """What the head documents point at.
+
+    Links are mapped by Markdown page, then fragment; labels are global in Sphinx.
+    """
 
     links: dict[str, dict[str, list[str]]] = field(default_factory=dict)
+    refs: dict[str, list[str]] = field(default_factory=dict)
+    labels: set[str] = field(default_factory=set)
 
 
 def incoming_links(tree: Tree, docs_root: str, named: list[str]) -> Incoming:
-    """Index the links of every head document.
+    """Index the links, {ref} roles and labels of every head document.
 
     Links resolve from the linking document, so pages sharing a file name stay apart.
     """
@@ -1098,6 +1103,9 @@ def incoming_links(tree: Tree, docs_root: str, named: list[str]) -> Incoming:
     tree.read_many(paths)
     found = Incoming()
     for page in filter(None, map(tree.page, paths)):
+        found.labels.update(label.lower() for label in page.labels)
+        for _, label in page.refs:
+            found.refs.setdefault(label.lower(), []).append(page.path)
         for _, link in page.links:
             resolved = link_target(page.path, link, docs_root)
             if resolved is None or not resolved[1]:
@@ -1119,6 +1127,7 @@ def check_anchors(
     """Check the anchors a page lost since the base and the links into the page."""
     head_anchors = head.targets
     linked = incoming.links.get(head.path, {})
+    labels = {label.lower() for label in base.labels} if base else set()
     lost = [
         anchor
         for anchor in dict.fromkeys(base.anchors if base else [])
@@ -1126,6 +1135,10 @@ def check_anchors(
     ]
     for anchor in lost:
         users = sorted(set(linked.get(anchor, [])) - {head.path})
+        # A label that another head document defines has moved, not gone.
+        label = anchor.lower()
+        gone = label in labels and label not in incoming.labels
+        referrers = sorted(set(incoming.refs.get(label, []))) if gone else []
         if users:
             report.fail(
                 f"{head.path}: anchor #{anchor} removed but linked from {', '.join(users)}"
@@ -1134,7 +1147,12 @@ def check_anchors(
             report.fail(
                 f"{head.path}: anchor #{anchor} removed but the page still links to it"
             )
-        else:
+        if referrers:
+            report.fail(
+                f"{head.path}: label {anchor} removed but {{ref}} roles in "
+                f"{', '.join(referrers)} still use it"
+            )
+        elif not users and anchor not in linked:
             report.warn(
                 f"{head.path}: anchor #{anchor} no longer defined "
                 "(preserve it with <span id> if it was published)"
