@@ -19,13 +19,12 @@ The script compares the base and head versions of every named page and reports:
   (info). A block split into several blocks, or several blocks merged into one,
   is a warning only when the new blocks hold every line of the old ones exactly
   once and in the same order on each page; a block that gained, lost or
-  reordered a line is a changed block. Each page is first aligned with its head
-  version, so each copy of a repeated command keeps its own place; only blocks
-  that left their place are matched elsewhere, as moves. A removed block whose
-  place between kept blocks holds a new block of the same language was replaced
-  (fail), however little of it is left. A block that moved, elsewhere on the
-  page or to another named page, while a new block of the same language took
-  its old place is a warning: the new block may replace it. When the moved
+  reordered a line is a changed block. Each page is aligned with its head
+  version before the checker looks for moves. A missing copy with a different
+  block of the same language in its place between kept blocks fails. If the
+  original appears elsewhere, a replacement can look like a move plus an
+  addition. The non-blocking warning includes a diff for human review.
+  Inspect both locations even when the checker exits 0. When the moved
   blocks were merged into one elsewhere, or the new block is in another
   language, the new block is only a note. When a copy left its place and no new
   block took it, the copy is removed (warn), since a move and a replacement
@@ -66,8 +65,8 @@ The script compares the base and head versions of every named page and reports:
   never by file name. A label is global, so a label a named page lost fails
   only when no head document defines it and a {ref} role still uses it;
 * blocks and rows of every named page that existed at the base are compared
-  together, whichever page is new, so moving material between them is not a
-  change and changing it on any of them is. Each new page gets a note;
+  together, whichever page is new, so moves between named pages are
+  allowed. Each new page gets a note;
 * on every named page, new or not, anchors defined twice and relative links
   whose file or fragment does not resolve (fail). Each of these messages names
   the page.
