@@ -1,7 +1,12 @@
 name: Code2Wav CPU comparison
 on:
   push:
-    branches: [ci/code2wav-ab-9559149]
+    branches:
+      - 'ci/code2wav-ab-9559149'
+  workflow_dispatch:
+concurrency:
+  group: code2wav-ab-9559149
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
